@@ -55,15 +55,18 @@ class SyncWorker(QObject):
     """Runs blocking Playwright / Google Sheets tasks off the main GUI thread."""
 
     log_signal = Signal(str)
+    options_signal = Signal(dict)
     finished_signal = Signal(bool, str)
 
-    def __init__(self, task: Callable[[Callable[[str], None]], str]) -> None:
+    def __init__(self, task: Callable[[Callable[[str], None]], tuple[str, Optional[dict[str, list[str]]]]]) -> None:
         super().__init__()
         self._task = task
 
     def run(self) -> None:
         try:
-            result_msg = self._task(self.log_signal.emit)
+            result_msg, discovered_opts = self._task(self.log_signal.emit)
+            if discovered_opts:
+                self.options_signal.emit(discovered_opts)
             self.finished_signal.emit(True, result_msg)
         except Exception as exc:
             self.log_signal.emit(f"ERROR: {exc}")
@@ -377,29 +380,28 @@ class MainWindow(QMainWindow):
         self,
         intakes: list[str],
         statuses: list[str],
-        selected_intakes: list[str],
+        excluded_intakes: list[str],
         excluded_statuses: list[str],
     ) -> None:
-        # Merge known defaults + discovered options + saved config values without duplicates.
-        merged_intakes = _merge_unique(intakes + selected_intakes + DEFAULT_INTAKES)
-        selected_lower = {v.lower() for v in selected_intakes}
-        select_all_by_default = len(selected_lower) == 0
+        # Merge discovered options + saved config values + defaults; new intakes are checked automatically.
+        merged_intakes = _merge_unique(intakes + excluded_intakes + DEFAULT_INTAKES)
+        excluded_intake_lower = {v.lower() for v in excluded_intakes}
 
         self.intake_list.clear()
         for intake in merged_intakes:
             item = QListWidgetItem(intake)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            checked = select_all_by_default or (intake.lower() in selected_lower)
+            checked = intake.lower() not in excluded_intake_lower
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             self.intake_list.addItem(item)
 
         merged_statuses = _merge_unique(statuses + excluded_statuses + DEFAULT_PRIMARY_STATUSES)
-        excluded_lower = {v.lower() for v in excluded_statuses}
+        excluded_status_lower = {v.lower() for v in excluded_statuses}
         self.status_list.clear()
         for status in merged_statuses:
             item = QListWidgetItem(status)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            checked = status.lower() in excluded_lower
+            checked = status.lower() in excluded_status_lower
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
             self.status_list.addItem(item)
 
@@ -434,7 +436,7 @@ class MainWindow(QMainWindow):
         self._populate_checklists(
             intakes=discovered_intakes,
             statuses=discovered_statuses,
-            selected_intakes=cfg.filter_intakes,
+            excluded_intakes=cfg.filter_exclude_intakes,
             excluded_statuses=cfg.filter_exclude_statuses,
         )
         self.exclude_duplicates_check.setChecked(cfg.filter_exclude_duplicates)
@@ -457,14 +459,11 @@ class MainWindow(QMainWindow):
         self.export_btn_sel_edit.setText(cfg.export_button_selector)
 
     def _collect_filter_fields(self) -> tuple[list[str], list[str], bool, str, str, str]:
-        checked_intakes: list[str] = []
-        total_intakes = self.intake_list.count()
-        for i in range(total_intakes):
+        excluded_intakes: list[str] = []
+        for i in range(self.intake_list.count()):
             item = self.intake_list.item(i)
-            if item.checkState() == Qt.CheckState.Checked:
-                checked_intakes.append(item.text())
-        # Empty list means "include all intakes" so newly appearing future intakes aren't dropped unintentionally.
-        selected_intakes = [] if len(checked_intakes) == total_intakes else checked_intakes
+            if item.checkState() != Qt.CheckState.Checked:
+                excluded_intakes.append(item.text())
 
         excluded_statuses: list[str] = []
         for i in range(self.status_list.count()):
@@ -476,7 +475,7 @@ class MainWindow(QMainWindow):
         date_from = self.date_from_edit.date().toString("dd-MM-yyyy") if date_col else ""
         date_to = self.date_to_edit.date().toString("dd-MM-yyyy") if date_col else ""
         return (
-            selected_intakes,
+            excluded_intakes,
             excluded_statuses,
             self.exclude_duplicates_check.isChecked(),
             date_col,
@@ -486,7 +485,7 @@ class MainWindow(QMainWindow):
 
     def _collect_config(self) -> AppConfig:
         (
-            selected_intakes,
+            excluded_intakes,
             excluded_statuses,
             exclude_duplicates,
             date_col,
@@ -512,7 +511,7 @@ class MainWindow(QMainWindow):
             google_worksheet_name=self.worksheet_edit.text().strip() or "Sheet1",
             sync_mode=str(self.sync_mode_combo.currentData() or "smart_bottom"),
             upsert_key_column=self.upsert_key_edit.text().strip() or DEFAULT_KEY_COLUMN,
-            filter_intakes=selected_intakes,
+            filter_exclude_intakes=excluded_intakes,
             filter_exclude_statuses=excluded_statuses,
             filter_exclude_duplicates=exclude_duplicates,
             filter_date_column=date_col,
@@ -572,7 +571,7 @@ class MainWindow(QMainWindow):
             self._populate_checklists(
                 intakes=opts["intakes"],
                 statuses=opts["statuses"],
-                selected_intakes=cfg.filter_intakes,
+                excluded_intakes=cfg.filter_exclude_intakes,
                 excluded_statuses=cfg.filter_exclude_statuses,
             )
         except Exception as exc:
@@ -608,7 +607,7 @@ class MainWindow(QMainWindow):
         self._populate_checklists(
             intakes=opts["intakes"],
             statuses=opts["statuses"],
-            selected_intakes=cfg.filter_intakes,
+            excluded_intakes=cfg.filter_exclude_intakes,
             excluded_statuses=cfg.filter_exclude_statuses,
         )
 
@@ -617,6 +616,17 @@ class MainWindow(QMainWindow):
         self._thread = None
         self._worker = None
         QMessageBox.critical(self, "Failed to Load Sheet Options", message)
+
+    def _merge_discovered_options_into_ui(self, opts: dict[str, list[str]]) -> None:
+        excluded_intakes, excluded_statuses, _, _, _, _ = self._collect_filter_fields()
+        existing_intakes = [self.intake_list.item(i).text() for i in range(self.intake_list.count())]
+        existing_statuses = [self.status_list.item(i).text() for i in range(self.status_list.count())]
+        self._populate_checklists(
+            intakes=opts.get("intakes", []) + existing_intakes,
+            statuses=opts.get("statuses", []) + existing_statuses,
+            excluded_intakes=excluded_intakes,
+            excluded_statuses=excluded_statuses,
+        )
 
     def _on_preview_filters(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(
@@ -628,7 +638,7 @@ class MainWindow(QMainWindow):
         if not selected:
             return
         cfg = self._collect_config()
-        if not cfg.filter_intakes and self._has_unchecked_intakes():
+        if self._has_unchecked_intakes():
             QMessageBox.warning(
                 self,
                 "No Intakes Selected",
@@ -637,9 +647,13 @@ class MainWindow(QMainWindow):
             return
         file_path = Path(selected)
 
-        def task(log: Callable[[str], None]) -> str:
+        def task(log: Callable[[str], None]) -> tuple[str, Optional[dict[str, list[str]]]]:
+            opts = fetch_excel_filter_options(file_path, sheet_name=cfg.excel_sheet_name or None)
             res = preview_local_filters(cfg, file_path, log=log)
-            return f"Preview: {res.total_rows} total -> {res.excluded_rows} skipped -> {res.kept_rows} kept."
+            return (
+                f"Preview: {res.total_rows} total -> {res.excluded_rows} skipped -> {res.kept_rows} kept.",
+                opts,
+            )
 
         self._start_background_task(task)
 
@@ -678,7 +692,9 @@ class MainWindow(QMainWindow):
         for btn in self._action_buttons:
             btn.setEnabled(not busy)
 
-    def _start_background_task(self, task: Callable[[Callable[[str], None]], str]) -> None:
+    def _start_background_task(
+        self, task: Callable[[Callable[[str], None]], tuple[str, Optional[dict[str, list[str]]]]]
+    ) -> None:
         if self._thread is not None and self._thread.isRunning():
             QMessageBox.warning(self, "Busy", "A task is already running.")
             return
@@ -690,6 +706,7 @@ class MainWindow(QMainWindow):
         worker.moveToThread(self._thread)
         self._thread.started.connect(worker.run)
         worker.log_signal.connect(self._append_log, Qt.ConnectionType.QueuedConnection)
+        worker.options_signal.connect(self._merge_discovered_options_into_ui, Qt.ConnectionType.QueuedConnection)
         worker.finished_signal.connect(self._on_task_finished, Qt.ConnectionType.QueuedConnection)
         worker.finished_signal.connect(self._thread.quit)
         self._thread.finished.connect(worker.deleteLater)
@@ -721,9 +738,9 @@ class MainWindow(QMainWindow):
     def _on_test_sheets(self) -> None:
         cfg = self._collect_config()
 
-        def task(log: Callable[[str], None]) -> str:
+        def task(log: Callable[[str], None]) -> tuple[str, Optional[dict[str, list[str]]]]:
             info = test_sheets_connection(cfg, log=log)
-            return f"Connected to '{info['spreadsheet_title']}'."
+            return f"Connected to '{info['spreadsheet_title']}'.", None
 
         self._start_background_task(task)
 
@@ -732,9 +749,10 @@ class MainWindow(QMainWindow):
 
         cfg = self._collect_config()
 
-        def task(log: Callable[[str], None]) -> str:
+        def task(log: Callable[[str], None]) -> tuple[str, Optional[dict[str, list[str]]]]:
             downloaded = download_portal_excel(cfg, log=log)
-            return f"Downloaded Excel file to {downloaded}"
+            opts = fetch_excel_filter_options(downloaded, sheet_name=cfg.excel_sheet_name or None, log=log)
+            return f"Downloaded Excel file to {downloaded}", opts
 
         self._start_background_task(task)
 
@@ -757,12 +775,14 @@ class MainWindow(QMainWindow):
         cfg = self._collect_config()
         file_path = Path(selected)
 
-        def task(log: Callable[[str], None]) -> str:
+        def task(log: Callable[[str], None]) -> tuple[str, Optional[dict[str, list[str]]]]:
+            opts = fetch_excel_filter_options(file_path, sheet_name=cfg.excel_sheet_name or None)
             summary = sync_local_file(cfg, file_path, log=log)
             return (
                 f"Synced '{summary.spreadsheet_title}' -> '{summary.worksheet_title}': "
                 f"modified={summary.rows_updated}, new_added={summary.rows_appended}, "
-                f"unchanged={summary.rows_unchanged}."
+                f"unchanged={summary.rows_unchanged}.",
+                opts,
             )
 
         self._start_background_task(task)
@@ -777,12 +797,14 @@ class MainWindow(QMainWindow):
             return
         cfg = self._collect_config()
 
-        def task(log: Callable[[str], None]) -> str:
+        def task(log: Callable[[str], None]) -> tuple[str, Optional[dict[str, list[str]]]]:
             downloaded, summary = run_full_sync(cfg, log=log)
+            opts = fetch_excel_filter_options(downloaded, sheet_name=cfg.excel_sheet_name or None)
             return (
                 f"Downloaded {downloaded.name} -> '{summary.worksheet_title}': "
                 f"modified={summary.rows_updated}, new_added={summary.rows_appended}, "
-                f"unchanged={summary.rows_unchanged}."
+                f"unchanged={summary.rows_unchanged}.",
+                opts,
             )
 
         self._start_background_task(task)

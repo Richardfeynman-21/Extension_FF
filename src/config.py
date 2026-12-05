@@ -104,7 +104,7 @@ class AppConfig:
     google_worksheet_name: str = "Sheet1"
     sync_mode: str = "smart_bottom"
     upsert_key_column: str = DEFAULT_KEY_COLUMN
-    filter_intakes: list[str] = field(default_factory=list)
+    filter_exclude_intakes: list[str] = field(default_factory=list)
     filter_exclude_statuses: list[str] = field(default_factory=list)
     filter_exclude_duplicates: bool = False
     filter_date_column: str = ""
@@ -157,7 +157,7 @@ class AppConfig:
             google_worksheet_name=get("GOOGLE_WORKSHEET_NAME", "Sheet1").strip() or "Sheet1",
             sync_mode=sync_mode,
             upsert_key_column=get("UPSERT_KEY_COLUMN", DEFAULT_KEY_COLUMN).strip() or DEFAULT_KEY_COLUMN,
-            filter_intakes=_parse_csv_list(get("FILTER_INTAKES", "")),
+            filter_exclude_intakes=_parse_csv_list(get("FILTER_EXCLUDE_INTAKES", "")),
             filter_exclude_statuses=_parse_csv_list(get("FILTER_EXCLUDE_STATUSES", "")),
             filter_exclude_duplicates=_parse_bool(get("FILTER_EXCLUDE_DUPLICATES", "false"), default=False),
             filter_date_column=get("FILTER_DATE_COLUMN", "").strip(),
@@ -196,7 +196,7 @@ class AppConfig:
             "GOOGLE_WORKSHEET_NAME": self.google_worksheet_name.strip() or "Sheet1",
             "SYNC_MODE": self.sync_mode if self.sync_mode in VALID_SYNC_MODES else "smart_bottom",
             "UPSERT_KEY_COLUMN": self.upsert_key_column.strip() or DEFAULT_KEY_COLUMN,
-            "FILTER_INTAKES": ", ".join(self.filter_intakes),
+            "FILTER_EXCLUDE_INTAKES": ", ".join(self.filter_exclude_intakes),
             "FILTER_EXCLUDE_STATUSES": ", ".join(self.filter_exclude_statuses),
             "FILTER_EXCLUDE_DUPLICATES": "true" if self.filter_exclude_duplicates else "false",
             "FILTER_DATE_COLUMN": self.filter_date_column.strip(),

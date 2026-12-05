@@ -34,7 +34,7 @@ class TestConfig(unittest.TestCase):
                 google_worksheet_name="Applications",
                 sync_mode="smart_top",
                 upsert_key_column="CAMS ID",
-                filter_intakes=["January/February 2027", "May/June 2026"],
+                filter_exclude_intakes=["September/October 2026"],
                 filter_exclude_statuses=["Case Closed"],
                 filter_exclude_duplicates=True,
                 filter_date_column="Last Updated",
@@ -51,7 +51,7 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(loaded.google_worksheet_name, "Applications")
             self.assertEqual(loaded.sync_mode, "smart_top")
             self.assertEqual(loaded.upsert_key_column, "CAMS ID")
-            self.assertEqual(loaded.filter_intakes, ["January/February 2027", "May/June 2026"])
+            self.assertEqual(loaded.filter_exclude_intakes, ["September/October 2026"])
             self.assertEqual(loaded.filter_exclude_statuses, ["Case Closed"])
             self.assertTrue(loaded.filter_exclude_duplicates)
             self.assertEqual(loaded.filter_date_column, "Last Updated")
@@ -220,17 +220,21 @@ class TestFilters(unittest.TestCase):
                 [2, "January/February 2027", "Case Closed", "Any Other Reason", "18-10-2026"],
                 [3, "January/February 2027", "Offer Issued", "Duplicate Entry", "18-10-2026"],
                 [4, "January/February 2027", "Offer Issued", "Conditional Offer", "01-09-2026"],
-                [5, "January/February 2027", "Offer Issued", "Conditional Offer", "25-10-2026"],
+                [5, "August 2027", "Offer Issued", "Conditional Offer", "25-10-2026"],
+                [6, "May 2027", "Offer Issued", "Conditional Offer", "26-10-2026"],
             ],
             source_file=Path("dummy.xlsx"),
             sheet_name="Applications",
         )
         opts = extract_available_options(table.headers, table.rows)
-        self.assertEqual(opts["intakes"], ["September/October 2026", "January/February 2027"])
+        self.assertEqual(
+            opts["intakes"],
+            ["September/October 2026", "January/February 2027", "August 2027", "May 2027"],
+        )
         self.assertEqual(opts["statuses"], ["Offer Issued", "Case Closed"])
 
         settings = FilterSettings(
-            selected_intakes=["January/February 2027"],
+            excluded_intakes=["September/October 2026"],
             excluded_statuses=["Case Closed"],
             exclude_duplicates=True,
             date_column="Last Updated",
@@ -238,13 +242,13 @@ class TestFilters(unittest.TestCase):
             date_to="31-10-2026",
         )
         result = apply_filters(table, settings)
-        self.assertEqual(result.total_rows, 5)
+        self.assertEqual(result.total_rows, 6)
         self.assertEqual(result.excluded_by_intake, 1)
         self.assertEqual(result.excluded_by_status, 1)
         self.assertEqual(result.excluded_by_duplicate, 1)
         self.assertEqual(result.excluded_by_date, 1)
-        self.assertEqual(result.kept_rows, 1)
-        self.assertEqual([r[0] for r in result.table.rows], [5])
+        self.assertEqual(result.kept_rows, 2)
+        self.assertEqual([r[0] for r in result.table.rows], [5, 6])
 
 
 if __name__ == "__main__":

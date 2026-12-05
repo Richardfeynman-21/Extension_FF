@@ -50,7 +50,7 @@ _DATE_FORMATS = (
 class FilterSettings:
     """Fixed filter options configured via UI checkboxes and date pickers."""
 
-    selected_intakes: list[str] = field(default_factory=list)
+    excluded_intakes: list[str] = field(default_factory=list)
     excluded_statuses: list[str] = field(default_factory=list)
     exclude_duplicates: bool = False
     date_column: str = ""
@@ -60,7 +60,7 @@ class FilterSettings:
     @classmethod
     def from_config(cls, config: AppConfig) -> "FilterSettings":
         return cls(
-            selected_intakes=list(config.filter_intakes),
+            excluded_intakes=list(config.filter_exclude_intakes),
             excluded_statuses=list(config.filter_exclude_statuses),
             exclude_duplicates=bool(config.filter_exclude_duplicates),
             date_column=config.filter_date_column.strip(),
@@ -70,7 +70,7 @@ class FilterSettings:
 
     def is_active(self) -> bool:
         return bool(
-            self.selected_intakes
+            self.excluded_intakes
             or self.excluded_statuses
             or self.exclude_duplicates
             or (self.date_column and (self.date_from or self.date_to))
@@ -155,7 +155,7 @@ def apply_filters(table: ParsedTable, settings: FilterSettings) -> FilterResult:
         )
 
     header_index = {h.strip().lower(): i for i, h in enumerate(table.headers)}
-    allowed_intakes = {v.strip().lower() for v in settings.selected_intakes if v.strip()}
+    blocked_intakes = {v.strip().lower() for v in settings.excluded_intakes if v.strip()}
     blocked_statuses = {v.strip().lower() for v in settings.excluded_statuses if v.strip()}
 
     from_date: Optional[date] = None
@@ -178,9 +178,9 @@ def apply_filters(table: ParsedTable, settings: FilterSettings) -> FilterResult:
     ex_date = 0
 
     for row in table.rows:
-        if allowed_intakes:
+        if blocked_intakes:
             row_intake = _get_cell(row, header_index, "Intake").lower()
-            if row_intake not in allowed_intakes:
+            if row_intake in blocked_intakes:
                 ex_intake += 1
                 continue
 
