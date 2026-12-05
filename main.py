@@ -17,12 +17,12 @@ def _cli_log(msg: str) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Local Crizac portal Excel downloader & Google Sheets updater."
+        description="Local Crizac portal Excel downloader & incremental Google Sheets updater."
     )
     parser.add_argument(
         "--cli",
         action="store_true",
-        help="Run the full portal-download -> filter -> Google Sheets sync without opening the GUI.",
+        help="Run the full portal-download -> filter -> incremental Google Sheets sync without GUI.",
     )
     parser.add_argument(
         "--download-only",
@@ -46,12 +46,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Used with --local-file: preview filter counts without updating Google Sheets.",
     )
     parser.add_argument(
-        "--filters-file",
-        type=Path,
-        default=None,
-        help="Optional path to a filter rules JSON file.",
-    )
-    parser.add_argument(
         "--env-file",
         type=Path,
         default=None,
@@ -73,8 +67,6 @@ def main(argv: list[str] | None = None) -> int:
         return launch_gui()
 
     config = AppConfig.load(env_path=args.env_file)
-    if args.filters_file is not None:
-        config.filter_rules_file = args.filters_file.expanduser().resolve()
 
     if args.test_sheets:
         test_sheets_connection(config, log=_cli_log)

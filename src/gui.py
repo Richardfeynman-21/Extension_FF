@@ -7,11 +7,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QDate, QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDateEdit,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -29,35 +30,24 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .config import AppConfig, VALID_SYNC_MODES, get_bundle_dir
+from .config import AppConfig, DEFAULT_KEY_COLUMN
 from .filters import (
-    FilterCondition,
-    FilterRule,
-    VALID_ACTIONS,
-    VALID_OPERATORS,
-    load_filter_rules,
-    save_filter_rules,
+    DEFAULT_INTAKES,
+    DEFAULT_PRIMARY_STATUSES,
+    FilterSettings,
+    parse_date_value,
 )
-from .portal_client import download_portal_excel
-from .sheets_updater import test_sheets_connection
-from .sync_runner import preview_local_filters, run_full_sync, sync_local_file
+from .sheets_updater import fetch_sheet_filter_options, test_sheets_connection
+from .sync_runner import (
+    fetch_excel_filter_options,
+    preview_local_filters,
+    run_full_sync,
+    sync_local_file,
+)
 
-COMMON_CRIZAC_COLUMNS = (
-    "Intake",
-    "Primary Status",
-    "Secondary Status",
-    "Date Added",
-    "Last Updated",
-    "Counsellor",
-    "Counsellor Email",
-    "University",
-    "Course",
-    "Course Type",
-    "Student Name",
-    "Student ID",
-    "CAMS ID",
-    "Passport No",
-    "Student Country",
+SYNC_MODE_LABELS = (
+    ("Update modified rows + Add new rows at BOTTOM", "smart_bottom"),
+    ("Update modified rows + Add new rows at TOP", "smart_top"),
 )
 
 
@@ -80,6 +70,26 @@ class SyncWorker(QObject):
             self.finished_signal.emit(False, str(exc))
 
 
+class OptionsWorker(QObject):
+    """Loads Intake and Primary Status options in the background."""
+
+    options_ready = Signal(dict)
+    log_signal = Signal(str)
+    error_signal = Signal(str)
+
+    def __init__(self, task: Callable[[Callable[[str], None]], dict[str, list[str]]]) -> None:
+        super().__init__()
+        self._task = task
+
+    def run(self) -> None:
+        try:
+            data = self._task(self.log_signal.emit)
+            self.options_ready.emit(data)
+        except Exception as exc:
+            self.log_signal.emit(f"ERROR: {exc}")
+            self.error_signal.emit(str(exc))
+
+
 class MainWindow(QMainWindow):
     """Main desktop window for configuring and running local portal-to-sheet syncs."""
 
@@ -87,15 +97,13 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config = config if config is not None else AppConfig.load()
         self._thread: Optional[QThread] = None
-        self._worker: Optional[SyncWorker] = None
+        self._worker: Optional[QObject] = None
         self._action_buttons: list[QPushButton] = []
-        self._filter_rules: list[FilterRule] = []
 
         self.setWindowTitle("Crizac -> Google Sheets Sync (Local)")
-        self.setMinimumSize(820, 740)
+        self.setMinimumSize(860, 760)
         self._build_ui()
         self._populate_from_config(self.config)
-        self._load_filters_into_ui(self.config.filter_rules_file)
         self._append_log(f"Loaded local config from: {self.config.env_file}")
 
     def _build_ui(self) -> None:
@@ -105,16 +113,18 @@ class MainWindow(QMainWindow):
         root_layout.setSpacing(10)
 
         header = QLabel(
-            "All credentials, filter rules, and service account keys stay strictly on your machine."
+            "Incremental sync: existing unchanged rows are kept untouched, modified rows are updated in-place, "
+            "and new rows are added at the top or bottom."
         )
+        header.setWordWrap(True)
         header.setStyleSheet("color: #6b7280; font-size: 12px;")
         root_layout.addWidget(header)
 
         tabs = QTabWidget()
         tabs.addTab(self._build_portal_tab(), "1. Portal & Download")
-        tabs.addTab(self._build_sheets_tab(), "2. Google Sheets")
-        tabs.addTab(self._build_selectors_tab(), "3. Advanced Selectors")
-        tabs.addTab(self._build_filters_tab(), "4. Filters")
+        tabs.addTab(self._build_sheets_tab(), "2. Google Sheets & Sync")
+        tabs.addTab(self._build_filters_tab(), "3. Filters")
+        tabs.addTab(self._build_selectors_tab(), "4. Advanced Selectors")
         root_layout.addWidget(tabs)
 
         actions_row = QHBoxLayout()
@@ -155,7 +165,7 @@ class MainWindow(QMainWindow):
         log_layout = QVBoxLayout(log_group)
         self.log_output = QPlainTextEdit()
         self.log_output.setReadOnly(True)
-        self.log_output.setMinimumHeight(180)
+        self.log_output.setMinimumHeight(165)
         log_layout.addWidget(self.log_output)
 
         clear_row = QHBoxLayout()
@@ -199,7 +209,7 @@ class MainWindow(QMainWindow):
         self.excel_sheet_edit.setPlaceholderText("Optional Excel tab name (defaults to first sheet)")
 
         self.headless_check = QCheckBox("Run browser in background (headless)")
-        self.headless_check.setToolTip("Keep unchecked while testing or when Crizac asks for Security check.")
+        self.headless_check.setToolTip("Keep unchecked when Crizac asks for Security check.")
 
         form.addRow("Portal Login URL:", self.portal_url_edit)
         form.addRow("Username / Email:", self.username_edit)
@@ -223,22 +233,120 @@ class MainWindow(QMainWindow):
         sa_row.addWidget(sa_browse)
 
         self.sheet_id_edit = QLineEdit()
-        self.sheet_id_edit.setPlaceholderText("Paste Google Sheet ID or full https://docs.google.com/spreadsheets/d/... URL")
+        self.sheet_id_edit.setPlaceholderText(
+            "Paste Google Sheet ID or full https://docs.google.com/spreadsheets/d/... URL"
+        )
 
         self.worksheet_edit = QLineEdit()
 
         self.sync_mode_combo = QComboBox()
-        self.sync_mode_combo.addItems(list(VALID_SYNC_MODES))
-        self.sync_mode_combo.currentTextChanged.connect(self._on_sync_mode_changed)
+        for label, code in SYNC_MODE_LABELS:
+            self.sync_mode_combo.addItem(label, userData=code)
 
         self.upsert_key_edit = QLineEdit()
-        self.upsert_key_edit.setPlaceholderText("Column header used to match existing rows (e.g. CAMS ID)")
+        self.upsert_key_edit.setPlaceholderText("Unique ID column used to detect modified/new rows (default: CAMS ID)")
 
         form.addRow("Service Account JSON:", sa_row)
         form.addRow("Google Sheet ID / URL:", self.sheet_id_edit)
         form.addRow("Worksheet Tab Name:", self.worksheet_edit)
-        form.addRow("Sync Mode:", self.sync_mode_combo)
-        form.addRow("Upsert Key Column:", self.upsert_key_edit)
+        form.addRow("Sync Behavior:", self.sync_mode_combo)
+        form.addRow("Match Rows By Column:", self.upsert_key_edit)
+        return tab
+
+    def _build_filters_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setSpacing(8)
+
+        # Load dynamic options bar
+        load_row = QHBoxLayout()
+        load_excel_btn = QPushButton("Load Intakes & Statuses from Excel...")
+        load_excel_btn.clicked.connect(self._on_load_options_from_excel)
+        load_sheet_btn = QPushButton("Load from Google Sheet")
+        load_sheet_btn.clicked.connect(self._on_load_options_from_sheet)
+        preview_btn = QPushButton("Preview Filter Counts on Excel...")
+        preview_btn.clicked.connect(self._on_preview_filters)
+        self._action_buttons.extend([load_excel_btn, load_sheet_btn, preview_btn])
+
+        load_row.addWidget(load_excel_btn)
+        load_row.addWidget(load_sheet_btn)
+        load_row.addStretch()
+        load_row.addWidget(preview_btn)
+        layout.addLayout(load_row)
+
+        # Two checklists side by side: Intakes to Include | Statuses to Ignore
+        lists_row = QHBoxLayout()
+        lists_row.setSpacing(12)
+
+        intake_box = QGroupBox("Intakes to Include (checked = sync)")
+        intake_layout = QVBoxLayout(intake_box)
+        self.intake_list = QListWidget()
+        intake_layout.addWidget(self.intake_list)
+
+        intake_btns = QHBoxLayout()
+        all_intakes_btn = QPushButton("Select All")
+        all_intakes_btn.clicked.connect(self._select_all_intakes)
+        ignore_sep_btn = QPushButton("Ignore September")
+        ignore_sep_btn.clicked.connect(self._ignore_september_intakes)
+        clear_intakes_btn = QPushButton("Uncheck All")
+        clear_intakes_btn.clicked.connect(self._clear_all_intakes)
+        intake_btns.addWidget(all_intakes_btn)
+        intake_btns.addWidget(ignore_sep_btn)
+        intake_btns.addWidget(clear_intakes_btn)
+        intake_layout.addLayout(intake_btns)
+        lists_row.addWidget(intake_box, stretch=1)
+
+        status_box = QGroupBox("Primary Statuses to Ignore (checked = skip)")
+        status_layout = QVBoxLayout(status_box)
+        self.status_list = QListWidget()
+        status_layout.addWidget(self.status_list)
+
+        self.exclude_duplicates_check = QCheckBox("Ignore Duplicate Entries (Secondary Status = Duplicate Entry)")
+        status_layout.addWidget(self.exclude_duplicates_check)
+
+        status_btns = QHBoxLayout()
+        ignore_closed_btn = QPushButton("Ignore Case Closed")
+        ignore_closed_btn.clicked.connect(self._preset_ignore_closed)
+        clear_status_btn = QPushButton("Allow All Statuses")
+        clear_status_btn.clicked.connect(self._clear_excluded_statuses)
+        status_btns.addWidget(ignore_closed_btn)
+        status_btns.addWidget(clear_status_btn)
+        status_layout.addLayout(status_btns)
+        lists_row.addWidget(status_box, stretch=1)
+
+        layout.addLayout(lists_row, stretch=1)
+
+        # Date range filter (From -> To)
+        date_box = QGroupBox("Date Range (optional: only sync applications updated/added between From and To)")
+        date_row = QHBoxLayout(date_box)
+
+        self.date_col_combo = QComboBox()
+        self.date_col_combo.addItem("All Dates (no date filter)", userData="")
+        self.date_col_combo.addItem("Last Updated", userData="Last Updated")
+        self.date_col_combo.addItem("Date Added", userData="Date Added")
+        self.date_col_combo.currentIndexChanged.connect(self._on_date_column_changed)
+
+        self.date_from_edit = QDateEdit()
+        self.date_from_edit.setDisplayFormat("dd-MM-yyyy")
+        self.date_from_edit.setCalendarPopup(True)
+        self.date_from_edit.setDate(QDate.currentDate().addMonths(-1))
+
+        self.date_to_edit = QDateEdit()
+        self.date_to_edit.setDisplayFormat("dd-MM-yyyy")
+        self.date_to_edit.setCalendarPopup(True)
+        self.date_to_edit.setDate(QDate.currentDate())
+
+        date_row.addWidget(QLabel("Filter By:"))
+        date_row.addWidget(self.date_col_combo)
+        date_row.addSpacing(12)
+        date_row.addWidget(QLabel("From:"))
+        date_row.addWidget(self.date_from_edit)
+        date_row.addWidget(QLabel("To:"))
+        date_row.addWidget(self.date_to_edit)
+        date_row.addStretch()
+
+        layout.addWidget(date_box)
+        self._on_date_column_changed()
         return tab
 
     def _build_selectors_tab(self) -> QWidget:
@@ -265,91 +373,35 @@ class MainWindow(QMainWindow):
         form.addRow("Export Button Selector:", self.export_btn_sel_edit)
         return tab
 
-    def _build_filters_tab(self) -> QWidget:
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.setSpacing(8)
+    def _populate_checklists(
+        self,
+        intakes: list[str],
+        statuses: list[str],
+        selected_intakes: list[str],
+        excluded_statuses: list[str],
+    ) -> None:
+        # Merge known defaults + discovered options + saved config values without duplicates.
+        merged_intakes = _merge_unique(intakes + selected_intakes + DEFAULT_INTAKES)
+        selected_lower = {v.lower() for v in selected_intakes}
+        select_all_by_default = len(selected_lower) == 0
 
-        file_row = QHBoxLayout()
-        self.filter_file_edit = QLineEdit()
-        browse_btn = QPushButton("Browse...")
-        browse_btn.clicked.connect(self._browse_filter_file)
-        load_presets_btn = QPushButton("Load Presets")
-        load_presets_btn.clicked.connect(self._on_load_filter_presets)
-        file_row.addWidget(QLabel("Filters JSON:"))
-        file_row.addWidget(self.filter_file_edit)
-        file_row.addWidget(browse_btn)
-        file_row.addWidget(load_presets_btn)
-        layout.addLayout(file_row)
+        self.intake_list.clear()
+        for intake in merged_intakes:
+            item = QListWidgetItem(intake)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            checked = select_all_by_default or (intake.lower() in selected_lower)
+            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            self.intake_list.addItem(item)
 
-        self.filter_list = QListWidget()
-        self.filter_list.itemChanged.connect(self._on_filter_item_toggled)
-        layout.addWidget(self.filter_list, stretch=1)
-
-        # Quick rule builder (supports 1 primary condition + optional 2nd AND condition)
-        builder = QGroupBox("Add Filter Rule")
-        b_layout = QVBoxLayout(builder)
-
-        top_row = QHBoxLayout()
-        self.rule_name_edit = QLineEdit()
-        self.rule_name_edit.setPlaceholderText("Rule name (e.g. Ignore Case Closed in September)")
-        self.rule_action_combo = QComboBox()
-        self.rule_action_combo.addItems(list(VALID_ACTIONS))
-        top_row.addWidget(QLabel("Name:"))
-        top_row.addWidget(self.rule_name_edit, stretch=1)
-        top_row.addWidget(QLabel("Action:"))
-        top_row.addWidget(self.rule_action_combo)
-        b_layout.addLayout(top_row)
-
-        self.cond1_col, self.cond1_op, self.cond1_val = self._make_condition_row()
-        b_layout.addLayout(self._wrap_cond_row("Condition 1:", self.cond1_col, self.cond1_op, self.cond1_val))
-
-        self.cond2_col, self.cond2_op, self.cond2_val = self._make_condition_row()
-        self.cond2_val.setPlaceholderText("Optional 2nd AND value (leave blank for single-condition rule)")
-        b_layout.addLayout(self._wrap_cond_row("AND Condition 2:", self.cond2_col, self.cond2_op, self.cond2_val))
-
-        btn_row = QHBoxLayout()
-        add_rule_btn = QPushButton("Add Rule")
-        add_rule_btn.clicked.connect(self._on_add_filter_rule)
-        remove_rule_btn = QPushButton("Remove Selected")
-        remove_rule_btn.clicked.connect(self._on_remove_filter_rule)
-        save_filters_btn = QPushButton("Save Filters")
-        save_filters_btn.clicked.connect(self._on_save_filters)
-        preview_filters_btn = QPushButton("Preview on File...")
-        preview_filters_btn.clicked.connect(self._on_preview_filters)
-        self._action_buttons.append(preview_filters_btn)
-
-        btn_row.addWidget(add_rule_btn)
-        btn_row.addWidget(remove_rule_btn)
-        btn_row.addStretch()
-        btn_row.addWidget(save_filters_btn)
-        btn_row.addWidget(preview_filters_btn)
-        b_layout.addLayout(btn_row)
-
-        layout.addWidget(builder)
-        return tab
-
-    def _make_condition_row(self) -> tuple[QComboBox, QComboBox, QLineEdit]:
-        col_combo = QComboBox()
-        col_combo.setEditable(True)
-        col_combo.addItems(list(COMMON_CRIZAC_COLUMNS))
-
-        op_combo = QComboBox()
-        op_combo.addItems(list(VALID_OPERATORS))
-
-        val_edit = QLineEdit()
-        val_edit.setPlaceholderText("Value (comma-separated for in_list / not_in_list)")
-        return col_combo, op_combo, val_edit
-
-    def _wrap_cond_row(
-        self, label: str, col_combo: QComboBox, op_combo: QComboBox, val_edit: QLineEdit
-    ) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.addWidget(QLabel(label))
-        row.addWidget(col_combo)
-        row.addWidget(op_combo)
-        row.addWidget(val_edit, stretch=1)
-        return row
+        merged_statuses = _merge_unique(statuses + excluded_statuses + DEFAULT_PRIMARY_STATUSES)
+        excluded_lower = {v.lower() for v in excluded_statuses}
+        self.status_list.clear()
+        for status in merged_statuses:
+            item = QListWidgetItem(status)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            checked = status.lower() in excluded_lower
+            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            self.status_list.addItem(item)
 
     def _populate_from_config(self, cfg: AppConfig) -> None:
         self.portal_url_edit.setText(cfg.portal_url)
@@ -359,22 +411,88 @@ class MainWindow(QMainWindow):
         self.download_dir_edit.setText(str(cfg.download_dir))
         self.excel_sheet_edit.setText(cfg.excel_sheet_name)
         self.headless_check.setChecked(cfg.headless)
-        self.filter_file_edit.setText(str(cfg.filter_rules_file))
 
         self.sa_file_edit.setText(str(cfg.service_account_file))
         self.sheet_id_edit.setText(cfg.google_sheet_id)
         self.worksheet_edit.setText(cfg.google_worksheet_name)
-        self.sync_mode_combo.setCurrentText(cfg.sync_mode)
-        self.upsert_key_edit.setText(cfg.upsert_key_column)
-        self._on_sync_mode_changed(cfg.sync_mode)
+        mode_idx = self.sync_mode_combo.findData(cfg.sync_mode)
+        self.sync_mode_combo.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
+        self.upsert_key_edit.setText(cfg.upsert_key_column or DEFAULT_KEY_COLUMN)
+
+        # Seed checklists with defaults (or latest local Excel file if present in downloads/)
+        discovered_intakes: list[str] = []
+        discovered_statuses: list[str] = []
+        latest_excel = _find_latest_export(cfg.download_dir)
+        if latest_excel is not None:
+            try:
+                opts = fetch_excel_filter_options(latest_excel, sheet_name=cfg.excel_sheet_name or None)
+                discovered_intakes = opts["intakes"]
+                discovered_statuses = opts["statuses"]
+            except Exception:
+                pass
+
+        self._populate_checklists(
+            intakes=discovered_intakes,
+            statuses=discovered_statuses,
+            selected_intakes=cfg.filter_intakes,
+            excluded_statuses=cfg.filter_exclude_statuses,
+        )
+        self.exclude_duplicates_check.setChecked(cfg.filter_exclude_duplicates)
+
+        date_idx = self.date_col_combo.findData(cfg.filter_date_column)
+        self.date_col_combo.setCurrentIndex(date_idx if date_idx >= 0 else 0)
+        if cfg.filter_date_from:
+            parsed_from = parse_date_value(cfg.filter_date_from)
+            if parsed_from:
+                self.date_from_edit.setDate(QDate(parsed_from.year, parsed_from.month, parsed_from.day))
+        if cfg.filter_date_to:
+            parsed_to = parse_date_value(cfg.filter_date_to)
+            if parsed_to:
+                self.date_to_edit.setDate(QDate(parsed_to.year, parsed_to.month, parsed_to.day))
+        self._on_date_column_changed()
 
         self.username_sel_edit.setText(cfg.username_selector)
         self.password_sel_edit.setText(cfg.password_selector)
         self.submit_sel_edit.setText(cfg.submit_selector)
         self.export_btn_sel_edit.setText(cfg.export_button_selector)
 
+    def _collect_filter_fields(self) -> tuple[list[str], list[str], bool, str, str, str]:
+        checked_intakes: list[str] = []
+        total_intakes = self.intake_list.count()
+        for i in range(total_intakes):
+            item = self.intake_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                checked_intakes.append(item.text())
+        # Empty list means "include all intakes" so newly appearing future intakes aren't dropped unintentionally.
+        selected_intakes = [] if len(checked_intakes) == total_intakes else checked_intakes
+
+        excluded_statuses: list[str] = []
+        for i in range(self.status_list.count()):
+            item = self.status_list.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                excluded_statuses.append(item.text())
+
+        date_col = str(self.date_col_combo.currentData() or "")
+        date_from = self.date_from_edit.date().toString("dd-MM-yyyy") if date_col else ""
+        date_to = self.date_to_edit.date().toString("dd-MM-yyyy") if date_col else ""
+        return (
+            selected_intakes,
+            excluded_statuses,
+            self.exclude_duplicates_check.isChecked(),
+            date_col,
+            date_from,
+            date_to,
+        )
+
     def _collect_config(self) -> AppConfig:
-        base_env = self.config.env_file
+        (
+            selected_intakes,
+            excluded_statuses,
+            exclude_duplicates,
+            date_col,
+            date_from,
+            date_to,
+        ) = self._collect_filter_fields()
         return AppConfig(
             portal_url=self.portal_url_edit.text().strip(),
             portal_username=self.username_edit.text().strip(),
@@ -389,84 +507,116 @@ class MainWindow(QMainWindow):
             download_timeout_sec=self.config.download_timeout_sec,
             download_dir=Path(self.download_dir_edit.text().strip() or "downloads").expanduser(),
             excel_sheet_name=self.excel_sheet_edit.text().strip(),
-            filter_rules_file=Path(self.filter_file_edit.text().strip() or "filters.json").expanduser(),
             service_account_file=Path(self.sa_file_edit.text().strip() or "credentials/service_account.json").expanduser(),
             google_sheet_id=self.sheet_id_edit.text().strip(),
             google_worksheet_name=self.worksheet_edit.text().strip() or "Sheet1",
-            sync_mode=self.sync_mode_combo.currentText(),
-            upsert_key_column=self.upsert_key_edit.text().strip(),
-            env_file=base_env,
+            sync_mode=str(self.sync_mode_combo.currentData() or "smart_bottom"),
+            upsert_key_column=self.upsert_key_edit.text().strip() or DEFAULT_KEY_COLUMN,
+            filter_intakes=selected_intakes,
+            filter_exclude_statuses=excluded_statuses,
+            filter_exclude_duplicates=exclude_duplicates,
+            filter_date_column=date_col,
+            filter_date_from=date_from,
+            filter_date_to=date_to,
+            env_file=self.config.env_file,
         )
 
-    def _load_filters_into_ui(self, path: Path) -> None:
-        self._filter_rules = load_filter_rules(path)
-        self._refresh_filter_list()
+    def _select_all_intakes(self) -> None:
+        for i in range(self.intake_list.count()):
+            self.intake_list.item(i).setCheckState(Qt.CheckState.Checked)
 
-    def _refresh_filter_list(self) -> None:
-        self.filter_list.blockSignals(True)
-        self.filter_list.clear()
-        for rule in self._filter_rules:
-            cond_summary = " AND ".join(
-                f"[{c.column}] {c.operator} '{c.value}'" for c in rule.conditions
+    def _clear_all_intakes(self) -> None:
+        for i in range(self.intake_list.count()):
+            self.intake_list.item(i).setCheckState(Qt.CheckState.Unchecked)
+
+    def _ignore_september_intakes(self) -> None:
+        for i in range(self.intake_list.count()):
+            item = self.intake_list.item(i)
+            state = Qt.CheckState.Unchecked if "september" in item.text().lower() else Qt.CheckState.Checked
+            item.setCheckState(state)
+
+    def _preset_ignore_closed(self) -> None:
+        targets = {"case closed", "non commissionable cases"}
+        for i in range(self.status_list.count()):
+            item = self.status_list.item(i)
+            if item.text().strip().lower() in targets:
+                item.setCheckState(Qt.CheckState.Checked)
+
+    def _clear_excluded_statuses(self) -> None:
+        for i in range(self.status_list.count()):
+            self.status_list.item(i).setCheckState(Qt.CheckState.Unchecked)
+        self.exclude_duplicates_check.setChecked(False)
+
+    def _on_date_column_changed(self) -> None:
+        enabled = bool(self.date_col_combo.currentData())
+        self.date_from_edit.setEnabled(enabled)
+        self.date_to_edit.setEnabled(enabled)
+
+    def _on_load_options_from_excel(self) -> None:
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Excel or CSV File to Load Options",
+            str(self._collect_config().download_dir),
+            "Spreadsheets (*.xlsx *.xlsm *.xls *.csv)",
+        )
+        if not selected:
+            return
+        cfg = self._collect_config()
+        file_path = Path(selected)
+        try:
+            opts = fetch_excel_filter_options(
+                file_path,
+                sheet_name=cfg.excel_sheet_name or None,
+                log=self._append_log,
             )
-            item = QListWidgetItem(f"[{rule.action.upper()}] {rule.name}  —  {cond_summary}")
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if rule.enabled else Qt.CheckState.Unchecked)
-            self.filter_list.addItem(item)
-        self.filter_list.blockSignals(False)
+            self._populate_checklists(
+                intakes=opts["intakes"],
+                statuses=opts["statuses"],
+                selected_intakes=cfg.filter_intakes,
+                excluded_statuses=cfg.filter_exclude_statuses,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Failed to Load Options", str(exc))
 
-    def _on_filter_item_toggled(self, item: QListWidgetItem) -> None:
-        row = self.filter_list.row(item)
-        if 0 <= row < len(self._filter_rules):
-            self._filter_rules[row].enabled = item.checkState() == Qt.CheckState.Checked
-
-    def _on_load_filter_presets(self) -> None:
-        preset_path = get_bundle_dir() / "filters.example.json"
-        if not preset_path.exists():
-            QMessageBox.warning(self, "Missing Presets", f"Presets file not found: {preset_path}")
+    def _on_load_options_from_sheet(self) -> None:
+        if self._thread is not None and self._thread.isRunning():
+            QMessageBox.warning(self, "Busy", "A task is already running.")
             return
-        self._filter_rules = load_filter_rules(preset_path)
-        self._refresh_filter_list()
-        self._append_log("Loaded preset filter rules (unchecked by default — check rules you want and click Save Filters).")
-
-    def _on_add_filter_rule(self) -> None:
-        col1 = self.cond1_col.currentText().strip()
-        op1 = self.cond1_op.currentText().strip()
-        val1 = self.cond1_val.text().strip()
-        if not col1 or (op1 not in ("is_empty", "is_not_empty") and not val1):
-            QMessageBox.warning(self, "Invalid Rule", "Condition 1 requires a column and value.")
-            return
-
-        conditions = [FilterCondition(column=col1, operator=op1, value=val1)]
-        val2 = self.cond2_val.text().strip()
-        op2 = self.cond2_op.currentText().strip()
-        col2 = self.cond2_col.currentText().strip()
-        if col2 and (val2 or op2 in ("is_empty", "is_not_empty")):
-            conditions.append(FilterCondition(column=col2, operator=op2, value=val2))
-
-        name = self.rule_name_edit.text().strip() or f"{self.rule_action_combo.currentText()} {col1}"
-        rule = FilterRule(
-            name=name,
-            action=self.rule_action_combo.currentText(),
-            enabled=True,
-            conditions=conditions,
+        cfg = self._collect_config()
+        self._set_busy(True)
+        self._thread = QThread(self)
+        worker = OptionsWorker(lambda log: fetch_sheet_filter_options(cfg, log=log))
+        self._worker = worker
+        worker.moveToThread(self._thread)
+        self._thread.started.connect(worker.run)
+        worker.log_signal.connect(self._append_log, Qt.ConnectionType.QueuedConnection)
+        worker.options_ready.connect(
+            lambda opts: self._on_sheet_options_loaded(opts, cfg),
+            Qt.ConnectionType.QueuedConnection,
         )
-        self._filter_rules.append(rule)
-        self._refresh_filter_list()
-        self.rule_name_edit.clear()
-        self.cond1_val.clear()
-        self.cond2_val.clear()
+        worker.error_signal.connect(self._on_options_error, Qt.ConnectionType.QueuedConnection)
+        worker.options_ready.connect(self._thread.quit)
+        worker.error_signal.connect(self._thread.quit)
+        self._thread.finished.connect(worker.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
+        self._thread.start()
 
-    def _on_remove_filter_rule(self) -> None:
-        row = self.filter_list.currentRow()
-        if 0 <= row < len(self._filter_rules):
-            self._filter_rules.pop(row)
-            self._refresh_filter_list()
+    def _on_sheet_options_loaded(self, opts: dict[str, list[str]], cfg: AppConfig) -> None:
+        self._set_busy(False)
+        self._thread = None
+        self._worker = None
+        self._populate_checklists(
+            intakes=opts["intakes"],
+            statuses=opts["statuses"],
+            selected_intakes=cfg.filter_intakes,
+            excluded_statuses=cfg.filter_exclude_statuses,
+        )
 
-    def _on_save_filters(self) -> None:
-        path = Path(self.filter_file_edit.text().strip() or "filters.json").expanduser()
-        save_filter_rules(path, self._filter_rules)
-        self._append_log(f"Saved {len(self._filter_rules)} filter rule(s) to {path}")
+    def _on_options_error(self, message: str) -> None:
+        self._set_busy(False)
+        self._thread = None
+        self._worker = None
+        QMessageBox.critical(self, "Failed to Load Sheet Options", message)
 
     def _on_preview_filters(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(
@@ -477,24 +627,33 @@ class MainWindow(QMainWindow):
         )
         if not selected:
             return
-        self._on_save_filters()
         cfg = self._collect_config()
+        if not cfg.filter_intakes and self._has_unchecked_intakes():
+            QMessageBox.warning(
+                self,
+                "No Intakes Selected",
+                "All intakes are currently unchecked, so 0 rows would match.",
+            )
+            return
         file_path = Path(selected)
 
         def task(log: Callable[[str], None]) -> str:
             res = preview_local_filters(cfg, file_path, log=log)
-            return f"Preview: {res.total_rows} total -> {res.excluded_rows} excluded -> {res.kept_rows} kept."
+            return f"Preview: {res.total_rows} total -> {res.excluded_rows} skipped -> {res.kept_rows} kept."
 
         self._start_background_task(task)
+
+    def _has_unchecked_intakes(self) -> bool:
+        for i in range(self.intake_list.count()):
+            if self.intake_list.item(i).checkState() == Qt.CheckState.Checked:
+                return False
+        return self.intake_list.count() > 0
 
     def _toggle_password_visibility(self, checked: bool) -> None:
         self.password_edit.setEchoMode(
             QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password
         )
         self.show_pwd_btn.setText("Hide" if checked else "Show")
-
-    def _on_sync_mode_changed(self, mode: str) -> None:
-        self.upsert_key_edit.setEnabled(mode == "upsert")
 
     def _browse_download_dir(self) -> None:
         selected = QFileDialog.getExistingDirectory(self, "Select Download Directory")
@@ -511,17 +670,6 @@ class MainWindow(QMainWindow):
         if selected:
             self.sa_file_edit.setText(selected)
 
-    def _browse_filter_file(self) -> None:
-        selected, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Filter Rules JSON",
-            "",
-            "JSON Files (*.json)",
-        )
-        if selected:
-            self.filter_file_edit.setText(selected)
-            self._load_filters_into_ui(Path(selected))
-
     def _append_log(self, message: str) -> None:
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.log_output.appendPlainText(f"[{timestamp}] {message}")
@@ -537,13 +685,14 @@ class MainWindow(QMainWindow):
 
         self._set_busy(True)
         self._thread = QThread(self)
-        self._worker = SyncWorker(task)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.log_signal.connect(self._append_log, Qt.ConnectionType.QueuedConnection)
-        self._worker.finished_signal.connect(self._on_task_finished, Qt.ConnectionType.QueuedConnection)
-        self._worker.finished_signal.connect(self._thread.quit)
-        self._thread.finished.connect(self._worker.deleteLater)
+        worker = SyncWorker(task)
+        self._worker = worker
+        worker.moveToThread(self._thread)
+        self._thread.started.connect(worker.run)
+        worker.log_signal.connect(self._append_log, Qt.ConnectionType.QueuedConnection)
+        worker.finished_signal.connect(self._on_task_finished, Qt.ConnectionType.QueuedConnection)
+        worker.finished_signal.connect(self._thread.quit)
+        self._thread.finished.connect(worker.deleteLater)
         self._thread.finished.connect(self._thread.deleteLater)
         self._thread.start()
 
@@ -557,6 +706,13 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Task Failed", message)
 
     def _on_save_config(self) -> None:
+        if self._has_unchecked_intakes():
+            QMessageBox.warning(
+                self,
+                "No Intakes Selected",
+                "At least one Intake must be checked (or click 'Select All').",
+            )
+            return
         cfg = self._collect_config()
         saved_path = cfg.save()
         self.config = AppConfig.load(saved_path)
@@ -572,6 +728,8 @@ class MainWindow(QMainWindow):
         self._start_background_task(task)
 
     def _on_test_download(self) -> None:
+        from .portal_client import download_portal_excel
+
         cfg = self._collect_config()
 
         def task(log: Callable[[str], None]) -> str:
@@ -581,6 +739,13 @@ class MainWindow(QMainWindow):
         self._start_background_task(task)
 
     def _on_sync_local_file(self) -> None:
+        if self._has_unchecked_intakes():
+            QMessageBox.warning(
+                self,
+                "No Intakes Selected",
+                "At least one Intake must be checked before syncing.",
+            )
+            return
         selected, _ = QFileDialog.getOpenFileName(
             self,
             "Select Local Excel or CSV File",
@@ -595,23 +760,56 @@ class MainWindow(QMainWindow):
         def task(log: Callable[[str], None]) -> str:
             summary = sync_local_file(cfg, file_path, log=log)
             return (
-                f"Updated '{summary.spreadsheet_title}' -> '{summary.worksheet_title}' "
-                f"({summary.rows_written} rows)."
+                f"Synced '{summary.spreadsheet_title}' -> '{summary.worksheet_title}': "
+                f"modified={summary.rows_updated}, new_added={summary.rows_appended}, "
+                f"unchanged={summary.rows_unchanged}."
             )
 
         self._start_background_task(task)
 
     def _on_run_full_sync(self) -> None:
+        if self._has_unchecked_intakes():
+            QMessageBox.warning(
+                self,
+                "No Intakes Selected",
+                "At least one Intake must be checked before syncing.",
+            )
+            return
         cfg = self._collect_config()
 
         def task(log: Callable[[str], None]) -> str:
             downloaded, summary = run_full_sync(cfg, log=log)
             return (
-                f"Downloaded {downloaded.name} and updated '{summary.spreadsheet_title}' "
-                f"-> '{summary.worksheet_title}' ({summary.rows_written} rows)."
+                f"Downloaded {downloaded.name} -> '{summary.worksheet_title}': "
+                f"modified={summary.rows_updated}, new_added={summary.rows_appended}, "
+                f"unchanged={summary.rows_unchanged}."
             )
 
         self._start_background_task(task)
+
+
+def _merge_unique(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    merged: list[str] = []
+    for item in items:
+        cleaned = item.strip()
+        if cleaned and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            merged.append(cleaned)
+    return merged
+
+
+def _find_latest_export(download_dir: Path) -> Optional[Path]:
+    if not download_dir.exists() or not download_dir.is_dir():
+        return None
+    candidates = [
+        p
+        for p in download_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".xlsx", ".xlsm", ".xls", ".csv")
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
 def launch_gui() -> int:

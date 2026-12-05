@@ -1,276 +1,229 @@
-"""Configurable row-filtering rules applied before syncing Excel data to Google Sheets."""
+"""Simple, fixed-option filters for Crizac application data."""
 
 from __future__ import annotations
 
-import json
-import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import date, datetime
-from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
+from .config import AppConfig
 from .excel_parser import ParsedTable
 
-VALID_ACTIONS = ("exclude", "include")
-VALID_OPERATORS = (
-    "equals",
-    "not_equals",
-    "contains",
-    "not_contains",
-    "starts_with",
-    "ends_with",
-    "in_list",
-    "not_in_list",
-    "month_is",
-    "month_not_is",
-    "is_empty",
-    "is_not_empty",
-)
+DEFAULT_INTAKES = [
+    "January/February 2027",
+    "November/December 2026",
+    "September/October 2026",
+    "July/August 2026",
+    "May/June 2026",
+    "Spring 2026",
+    "March/April 2026",
+    "January/February 2026",
+]
 
-_MONTH_MAP = {
-    "jan": 1, "january": 1, "1": 1, "01": 1,
-    "feb": 2, "february": 2, "2": 2, "02": 2,
-    "mar": 3, "march": 3, "3": 3, "03": 3,
-    "apr": 4, "april": 4, "4": 4, "04": 4,
-    "may": 5, "5": 5, "05": 5,
-    "jun": 6, "june": 6, "6": 6, "06": 6,
-    "jul": 7, "july": 7, "7": 7, "07": 7,
-    "aug": 8, "august": 8, "8": 8, "08": 8,
-    "sep": 9, "sept": 9, "september": 9, "9": 9, "09": 9,
-    "oct": 10, "october": 10, "10": 10,
-    "nov": 11, "november": 11, "11": 11,
-    "dec": 12, "december": 12, "12": 12,
-}
+DEFAULT_PRIMARY_STATUSES = [
+    "Offer Issued",
+    "Application Processed",
+    "Application Not Processed",
+    "With CAS Team/Payment Team",
+    "Full and Final Payment Done",
+    "Commission In Process",
+    "Enquiry",
+    "Suggested Alternate Institution",
+    "Case Closed",
+    "Non Commissionable Cases",
+    "Refund Required",
+]
+
+VALID_DATE_COLUMNS = ("", "Last Updated", "Date Added")
 
 _DATE_FORMATS = (
     "%d-%m-%Y",
-    "%d/%m/%Y",
     "%Y-%m-%d",
+    "%d/%m/%Y",
     "%Y/%m/%d",
     "%d-%m-%Y %H:%M:%S",
     "%Y-%m-%d %H:%M:%S",
-    "%d %b %Y",
-    "%d %B %Y",
 )
 
-_MONTH_NAME_RE = re.compile(r"[a-zA-Z]+")
-
 
 @dataclass
-class FilterCondition:
-    """Single column condition inside a filter rule."""
+class FilterSettings:
+    """Fixed filter options configured via UI checkboxes and date pickers."""
 
-    column: str
-    operator: str
-    value: str = ""
+    selected_intakes: list[str] = field(default_factory=list)
+    excluded_statuses: list[str] = field(default_factory=list)
+    exclude_duplicates: bool = False
+    date_column: str = ""
+    date_from: str = ""
+    date_to: str = ""
 
-    def __post_init__(self) -> None:
-        self.column = self.column.strip()
-        self.operator = self.operator.strip().lower()
-        if self.operator not in VALID_OPERATORS:
-            raise ValueError(
-                f"Unsupported filter operator '{self.operator}'. "
-                f"Valid operators: {', '.join(VALID_OPERATORS)}"
-            )
+    @classmethod
+    def from_config(cls, config: AppConfig) -> "FilterSettings":
+        return cls(
+            selected_intakes=list(config.filter_intakes),
+            excluded_statuses=list(config.filter_exclude_statuses),
+            exclude_duplicates=bool(config.filter_exclude_duplicates),
+            date_column=config.filter_date_column.strip(),
+            date_from=config.filter_date_from.strip(),
+            date_to=config.filter_date_to.strip(),
+        )
 
-
-@dataclass
-class FilterRule:
-    """Rule matching rows when ALL of its conditions hold (logical AND)."""
-
-    name: str
-    action: str = "exclude"
-    enabled: bool = True
-    conditions: list[FilterCondition] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        self.name = self.name.strip() or "Unnamed Rule"
-        self.action = self.action.strip().lower()
-        if self.action not in VALID_ACTIONS:
-            raise ValueError(f"Unsupported filter action '{self.action}'. Use 'exclude' or 'include'.")
+    def is_active(self) -> bool:
+        return bool(
+            self.selected_intakes
+            or self.excluded_statuses
+            or self.exclude_duplicates
+            or (self.date_column and (self.date_from or self.date_to))
+        )
 
 
 @dataclass
 class FilterResult:
-    """Result returned after applying FilterRules to a ParsedTable."""
+    """Filtered table plus per-filter exclusion counts."""
 
     table: ParsedTable
     total_rows: int
     kept_rows: int
     excluded_rows: int
-    rule_hits: dict[str, int]
+    excluded_by_intake: int
+    excluded_by_status: int
+    excluded_by_duplicate: int
+    excluded_by_date: int
 
 
-def _parse_target_month(raw_value: str) -> int | None:
-    cleaned = raw_value.strip().lower()
-    return _MONTH_MAP.get(cleaned)
-
-
-def _extract_cell_month(cell_value: Any) -> int | None:
-    if cell_value is None:
+def parse_date_value(raw: Any) -> Optional[date]:
+    """Parse common Crizac / ISO date strings into a Python date."""
+    if raw is None:
         return None
-    if isinstance(cell_value, (datetime, date)):
-        return cell_value.month
-    text = str(cell_value).strip()
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    text = str(raw).strip()
     if not text:
         return None
     for fmt in _DATE_FORMATS:
         try:
-            return datetime.strptime(text, fmt).month
+            return datetime.strptime(text, fmt).date()
         except ValueError:
             continue
-    for token in _MONTH_NAME_RE.findall(text.lower()):
-        if token in _MONTH_MAP:
-            return _MONTH_MAP[token]
     return None
 
 
-def _split_list(raw_value: str) -> list[str]:
-    return [item.strip().lower() for item in raw_value.split(",") if item.strip()]
+def _get_cell(row: list[Any], header_index: dict[str, int], col_name: str) -> str:
+    idx = header_index.get(col_name.lower())
+    if idx is None or idx >= len(row):
+        return ""
+    val = row[idx]
+    return "" if val is None else str(val).strip()
 
 
-def _matches_condition(cell_value: Any, condition: FilterCondition) -> bool:
-    text = "" if cell_value is None else str(cell_value).strip()
-    lower_text = text.lower()
-    target = condition.value.strip()
-    lower_target = target.lower()
-    op = condition.operator
+def extract_available_options(headers: list[str], rows: list[list[Any]]) -> dict[str, list[str]]:
+    """Collect unique Intake and Primary Status values seen in an Excel or Google Sheet table."""
+    header_index = {str(h).strip().lower(): i for i, h in enumerate(headers)}
+    intakes: list[str] = []
+    seen_intakes: set[str] = set()
+    statuses: list[str] = []
+    seen_statuses: set[str] = set()
 
-    if op == "is_empty":
-        return text == ""
-    if op == "is_not_empty":
-        return text != ""
-    if op == "equals":
-        return lower_text == lower_target
-    if op == "not_equals":
-        return lower_text != lower_target
-    if op == "contains":
-        return lower_target in lower_text
-    if op == "not_contains":
-        return lower_target not in lower_text
-    if op == "starts_with":
-        return lower_text.startswith(lower_target)
-    if op == "ends_with":
-        return lower_text.endswith(lower_target)
-    if op == "in_list":
-        return lower_text in _split_list(target)
-    if op == "not_in_list":
-        return lower_text not in _split_list(target)
-    if op in ("month_is", "month_not_is"):
-        target_month = _parse_target_month(target)
-        if target_month is None:
-            raise ValueError(f"Invalid month value '{condition.value}' for '{op}'.")
-        cell_month = _extract_cell_month(cell_value)
-        matched = cell_month == target_month
-        return matched if op == "month_is" else (cell_month is not None and not matched)
+    for row in rows:
+        intake = _get_cell(row, header_index, "Intake")
+        if intake and intake.lower() not in seen_intakes:
+            seen_intakes.add(intake.lower())
+            intakes.append(intake)
 
-    raise ValueError(f"Unsupported filter operator: {op}")
+        status = _get_cell(row, header_index, "Primary Status")
+        if status and status.lower() not in seen_statuses:
+            seen_statuses.add(status.lower())
+            statuses.append(status)
+
+    return {"intakes": intakes, "statuses": statuses}
 
 
-def _matches_rule(
-    row: list[Any],
-    header_index: dict[str, int],
-    rule: FilterRule,
-) -> bool:
-    if not rule.conditions:
-        return False
-    for cond in rule.conditions:
-        col_key = cond.column.lower()
-        if col_key not in header_index:
-            raise KeyError(
-                f"Filter rule '{rule.name}' references missing column '{cond.column}'. "
-                f"Available columns: {', '.join(header_index.keys())}"
-            )
-        idx = header_index[col_key]
-        cell = row[idx] if idx < len(row) else ""
-        if not _matches_condition(cell, cond):
-            return False
-    return True
-
-
-def apply_filters(table: ParsedTable, rules: list[FilterRule]) -> FilterResult:
-    """Apply enabled include/exclude FilterRules to a ParsedTable."""
-    enabled_rules = [r for r in rules if r.enabled and r.conditions]
-    if not enabled_rules:
+def apply_filters(table: ParsedTable, settings: FilterSettings) -> FilterResult:
+    """Filter parsed rows according to the user's fixed Intake, Status, Duplicate, and Date options."""
+    if not settings.is_active():
         return FilterResult(
             table=table,
             total_rows=len(table.rows),
             kept_rows=len(table.rows),
             excluded_rows=0,
-            rule_hits={},
+            excluded_by_intake=0,
+            excluded_by_status=0,
+            excluded_by_duplicate=0,
+            excluded_by_date=0,
         )
 
     header_index = {h.strip().lower(): i for i, h in enumerate(table.headers)}
-    include_rules = [r for r in enabled_rules if r.action == "include"]
-    exclude_rules = [r for r in enabled_rules if r.action == "exclude"]
-    rule_hits: dict[str, int] = {r.name: 0 for r in enabled_rules}
+    allowed_intakes = {v.strip().lower() for v in settings.selected_intakes if v.strip()}
+    blocked_statuses = {v.strip().lower() for v in settings.excluded_statuses if v.strip()}
 
-    kept_rows: list[list[Any]] = []
+    from_date: Optional[date] = None
+    to_date: Optional[date] = None
+    date_col = settings.date_column.strip()
+    if date_col:
+        if settings.date_from:
+            from_date = parse_date_value(settings.date_from)
+            if from_date is None:
+                raise ValueError(f"Invalid From Date '{settings.date_from}'. Use DD-MM-YYYY or YYYY-MM-DD.")
+        if settings.date_to:
+            to_date = parse_date_value(settings.date_to)
+            if to_date is None:
+                raise ValueError(f"Invalid To Date '{settings.date_to}'. Use DD-MM-YYYY or YYYY-MM-DD.")
+
+    kept: list[list[Any]] = []
+    ex_intake = 0
+    ex_status = 0
+    ex_dup = 0
+    ex_date = 0
+
     for row in table.rows:
-        if include_rules:
-            matched_include = False
-            for rule in include_rules:
-                if _matches_rule(row, header_index, rule):
-                    rule_hits[rule.name] += 1
-                    matched_include = True
-            if not matched_include:
+        if allowed_intakes:
+            row_intake = _get_cell(row, header_index, "Intake").lower()
+            if row_intake not in allowed_intakes:
+                ex_intake += 1
                 continue
 
-        excluded = False
-        for rule in exclude_rules:
-            if _matches_rule(row, header_index, rule):
-                rule_hits[rule.name] += 1
-                excluded = True
-        if not excluded:
-            kept_rows.append(row)
+        if blocked_statuses:
+            row_status = _get_cell(row, header_index, "Primary Status").lower()
+            if row_status in blocked_statuses:
+                ex_status += 1
+                continue
+
+        if settings.exclude_duplicates:
+            sec_status = _get_cell(row, header_index, "Secondary Status").lower()
+            if sec_status == "duplicate entry":
+                ex_dup += 1
+                continue
+
+        if date_col and (from_date is not None or to_date is not None):
+            cell_raw = _get_cell(row, header_index, date_col)
+            cell_date = parse_date_value(cell_raw)
+            if cell_date is None:
+                ex_date += 1
+                continue
+            if from_date is not None and cell_date < from_date:
+                ex_date += 1
+                continue
+            if to_date is not None and cell_date > to_date:
+                ex_date += 1
+                continue
+
+        kept.append(row)
 
     filtered_table = ParsedTable(
         headers=list(table.headers),
-        rows=kept_rows,
+        rows=kept,
         source_file=table.source_file,
         sheet_name=table.sheet_name,
     )
     return FilterResult(
         table=filtered_table,
         total_rows=len(table.rows),
-        kept_rows=len(kept_rows),
-        excluded_rows=len(table.rows) - len(kept_rows),
-        rule_hits=rule_hits,
+        kept_rows=len(kept),
+        excluded_rows=len(table.rows) - len(kept),
+        excluded_by_intake=ex_intake,
+        excluded_by_status=ex_status,
+        excluded_by_duplicate=ex_dup,
+        excluded_by_date=ex_date,
     )
-
-
-def load_filter_rules(path: Path) -> list[FilterRule]:
-    """Load FilterRule list from a JSON file (returns [] if file does not exist)."""
-    if not path.exists():
-        return []
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, list):
-        raise ValueError(f"Filter file {path} must contain a JSON array of rules.")
-
-    rules: list[FilterRule] = []
-    for entry in raw:
-        conds = [
-            FilterCondition(
-                column=str(c["column"]),
-                operator=str(c["operator"]),
-                value=str(c.get("value", "")),
-            )
-            for c in entry.get("conditions", [])
-        ]
-        rules.append(
-            FilterRule(
-                name=str(entry.get("name", "Rule")),
-                action=str(entry.get("action", "exclude")),
-                enabled=bool(entry.get("enabled", True)),
-                conditions=conds,
-            )
-        )
-    return rules
-
-
-def save_filter_rules(path: Path, rules: list[FilterRule]) -> Path:
-    """Persist FilterRule list to a JSON file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = [asdict(rule) for rule in rules]
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    return path

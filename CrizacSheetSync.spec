@@ -7,9 +7,7 @@ from PyInstaller.utils.hooks import collect_all
 
 project_dir = Path(SPECPATH).resolve()
 
-datas = [
-    (str(project_dir / "filters.example.json"), "."),
-]
+datas = []
 
 sa_file = project_dir / "credentials" / "service_account.json"
 if sa_file.exists():

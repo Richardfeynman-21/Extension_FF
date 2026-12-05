@@ -1,4 +1,4 @@
-"""Pure-Python Google Service Account authentication and Google Sheets v4 sync."""
+"""Pure-Python Google Service Account authentication and incremental Google Sheets v4 sync."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable
 
 import requests
 import rsa
@@ -15,6 +15,7 @@ from pyasn1.codec.der import decoder as der_decoder
 
 from .config import AppConfig
 from .excel_parser import ParsedTable
+from .filters import extract_available_options
 
 SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
 SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets"
@@ -26,7 +27,7 @@ LogCallback = Callable[[str], None]
 
 @dataclass
 class SyncSummary:
-    """Result summary returned after updating a Google Sheet."""
+    """Result summary returned after incremental Google Sheet synchronization."""
 
     spreadsheet_title: str
     worksheet_title: str
@@ -34,6 +35,7 @@ class SyncSummary:
     rows_written: int
     rows_updated: int
     rows_appended: int
+    rows_unchanged: int = 0
 
 
 def _noop_log(_: str) -> None:
@@ -56,7 +58,6 @@ def _load_rsa_private_key(pem_text: str) -> rsa.PrivateKey:
         if line.strip() and not line.strip().startswith("-----")
     ]
     der_bytes = base64.b64decode("".join(lines))
-    # PKCS#8 PrivateKeyInfo: SEQUENCE { version, algorithmIdentifier, privateKey OCTET STRING }
     pkcs8_seq, _ = der_decoder.decode(der_bytes)
     pkcs1_der = bytes(pkcs8_seq[2])
     return rsa.PrivateKey.load_pkcs1(pkcs1_der, format="DER")
@@ -195,10 +196,27 @@ class _SheetsClient:
         }
         self._request("POST", url, json=body)
 
-    def clear_worksheet(self, sheet_id: str, title: str) -> None:
-        encoded = _encode_range(_quote_sheet_title(title))
-        url = f"{SHEETS_API_BASE}/{sheet_id}/values/{encoded}:clear"
-        self._request("POST", url, json={})
+    def insert_rows(self, sheet_id: str, ws_id: int, start_index: int, count: int) -> None:
+        """Insert `count` blank rows at 0-based `start_index` without inheriting header style."""
+        if count <= 0:
+            return
+        url = f"{SHEETS_API_BASE}/{sheet_id}:batchUpdate"
+        body = {
+            "requests": [
+                {
+                    "insertDimension": {
+                        "range": {
+                            "sheetId": ws_id,
+                            "dimension": "ROWS",
+                            "startIndex": start_index,
+                            "endIndex": start_index + count,
+                        },
+                        "inheritFromBefore": False,
+                    }
+                }
+            ]
+        }
+        self._request("POST", url, json=body)
 
     def get_values(self, sheet_id: str, a1_range: str) -> list[list[Any]]:
         encoded = _encode_range(a1_range)
@@ -302,6 +320,16 @@ def _write_in_chunks(
         client.update_values(sheet_id, f"{quoted_title}!A{row_num}", chunk)
 
 
+def _rows_differ(incoming: list[Any], existing: list[Any], num_cols: int) -> bool:
+    """Return True if any cell in incoming[:num_cols] differs from existing[:num_cols]."""
+    for idx in range(num_cols):
+        inc_val = "" if idx >= len(incoming) or incoming[idx] is None else str(incoming[idx])
+        ext_val = "" if idx >= len(existing) or existing[idx] is None else str(existing[idx])
+        if inc_val != ext_val:
+            return True
+    return False
+
+
 def test_sheets_connection(config: AppConfig, log: LogCallback = _noop_log) -> dict[str, Any]:
     """Verify local service account credentials and access to the target Google Sheet."""
     sa_email = _read_service_account_email(config)
@@ -318,10 +346,34 @@ def test_sheets_connection(config: AppConfig, log: LogCallback = _noop_log) -> d
     }
 
 
+def fetch_sheet_filter_options(config: AppConfig, log: LogCallback = _noop_log) -> dict[str, list[str]]:
+    """Read unique Intake and Primary Status values directly from the target Google Sheet."""
+    client = _authorize_client(config)
+    metadata = client.get_metadata(config.google_sheet_id)
+    ws_title = config.google_worksheet_name
+    exists = any(s.get("properties", {}).get("title") == ws_title for s in metadata.get("sheets", []))
+    if not exists:
+        log(f"Worksheet '{ws_title}' does not exist yet.")
+        return {"intakes": [], "statuses": []}
+
+    values = client.get_values(config.google_sheet_id, _quote_sheet_title(ws_title))
+    if len(values) <= 1:
+        return {"intakes": [], "statuses": []}
+    options = extract_available_options(values[0], values[1:])
+    log(
+        f"Loaded {len(options['intakes'])} intake(s) and {len(options['statuses'])} status(es) from Google Sheet."
+    )
+    return options
+
+
 def update_google_sheet(config: AppConfig, table: ParsedTable, log: LogCallback = _noop_log) -> SyncSummary:
-    """Write parsed Excel data to the target Google Sheet using the configured sync mode."""
+    """Incrementally update modified rows and insert new rows at top or bottom without wiping."""
     if not table.headers:
         raise ValueError("The downloaded Excel file has no column headers.")
+
+    mode = config.sync_mode
+    if mode not in ("smart_bottom", "smart_top"):
+        raise ValueError(f"Unsupported SYNC_MODE: '{mode}'. Use 'smart_bottom' or 'smart_top'.")
 
     client = _authorize_client(config)
     metadata = client.get_metadata(config.google_sheet_id)
@@ -340,12 +392,12 @@ def update_google_sheet(config: AppConfig, table: ParsedTable, log: LogCallback 
         log=log,
     )
     ws_title = str(ws_props["title"])
+    ws_id = int(ws_props["sheetId"])
     quoted_title = _quote_sheet_title(ws_title)
-    mode = config.sync_mode
 
-    if mode == "replace":
-        log(f"Replacing contents of worksheet '{ws_title}' ({len(table.rows)} data rows)...")
-        client.clear_worksheet(config.google_sheet_id, ws_title)
+    existing = client.get_values(config.google_sheet_id, quoted_title)
+    if not existing or not existing[0]:
+        log(f"Worksheet '{ws_title}' is empty; writing headers and {len(table.rows)} row(s)...")
         _write_in_chunks(client, config.google_sheet_id, ws_title, [table.headers] + table.rows, start_row=1)
         return SyncSummary(
             spreadsheet_title=spreadsheet_title,
@@ -353,70 +405,41 @@ def update_google_sheet(config: AppConfig, table: ParsedTable, log: LogCallback 
             sync_mode=mode,
             rows_written=len(table.rows),
             rows_updated=0,
-            rows_appended=0,
-        )
-
-    if mode == "append":
-        existing_first_row = client.get_values(config.google_sheet_id, f"{quoted_title}!1:1")
-        if not existing_first_row or not existing_first_row[0]:
-            log(f"Worksheet '{ws_title}' is empty; writing headers and {len(table.rows)} rows...")
-            _write_in_chunks(client, config.google_sheet_id, ws_title, [table.headers] + table.rows, start_row=1)
-        else:
-            log(f"Appending {len(table.rows)} rows to worksheet '{ws_title}'...")
-            for offset in range(0, len(table.rows), CHUNK_SIZE):
-                chunk = table.rows[offset : offset + CHUNK_SIZE]
-                client.append_values(config.google_sheet_id, ws_title, chunk)
-        return SyncSummary(
-            spreadsheet_title=spreadsheet_title,
-            worksheet_title=ws_title,
-            sync_mode=mode,
-            rows_written=len(table.rows),
-            rows_updated=0,
             rows_appended=len(table.rows),
+            rows_unchanged=0,
         )
 
-    if mode == "upsert":
-        key_col = config.upsert_key_column.strip()
-        if key_col not in table.headers:
-            raise ValueError(
-                f"UPSERT_KEY_COLUMN '{key_col}' not found in Excel headers: {', '.join(table.headers)}"
-            )
-        src_key_idx = table.headers.index(key_col)
+    key_col = config.upsert_key_column.strip() or "CAMS ID"
+    if key_col not in table.headers:
+        raise ValueError(
+            f"UPSERT_KEY_COLUMN '{key_col}' not found in Excel headers: {', '.join(table.headers)}"
+        )
+    src_key_idx = table.headers.index(key_col)
 
-        existing = client.get_values(config.google_sheet_id, quoted_title)
-        if not existing:
-            log(f"Worksheet '{ws_title}' is empty; writing headers and {len(table.rows)} rows...")
-            _write_in_chunks(client, config.google_sheet_id, ws_title, [table.headers] + table.rows, start_row=1)
-            return SyncSummary(
-                spreadsheet_title=spreadsheet_title,
-                worksheet_title=ws_title,
-                sync_mode=mode,
-                rows_written=len(table.rows),
-                rows_updated=0,
-                rows_appended=len(table.rows),
-            )
+    existing_headers = [str(h).strip() for h in existing[0]]
+    if key_col not in existing_headers:
+        raise ValueError(
+            f"UPSERT_KEY_COLUMN '{key_col}' not found in existing worksheet headers: {', '.join(existing_headers)}"
+        )
+    dst_key_idx = existing_headers.index(key_col)
 
-        existing_headers = [str(h).strip() for h in existing[0]]
-        if key_col not in existing_headers:
-            raise ValueError(
-                f"UPSERT_KEY_COLUMN '{key_col}' not found in existing worksheet headers: {', '.join(existing_headers)}"
-            )
-        dst_key_idx = existing_headers.index(key_col)
+    key_to_existing: dict[str, tuple[int, list[Any]]] = {}
+    for idx, existing_row in enumerate(existing[1:], start=2):
+        key_val = str(existing_row[dst_key_idx]).strip() if dst_key_idx < len(existing_row) else ""
+        if key_val:
+            key_to_existing[key_val] = (idx, existing_row)
 
-        key_to_row_num: dict[str, int] = {}
-        for idx, existing_row in enumerate(existing[1:], start=2):
-            key_val = str(existing_row[dst_key_idx]).strip() if dst_key_idx < len(existing_row) else ""
-            if key_val:
-                key_to_row_num[key_val] = idx
+    num_cols = len(table.headers)
+    end_col_a1 = _col_index_to_a1(num_cols)
+    batch_updates: list[dict[str, Any]] = []
+    new_rows: list[list[Any]] = []
+    unchanged_count = 0
 
-        end_col_a1 = _col_index_to_a1(len(table.headers))
-        batch_updates: list[dict[str, Any]] = []
-        rows_to_append: list[list[Any]] = []
-
-        for row in table.rows:
-            key_val = str(row[src_key_idx]).strip() if src_key_idx < len(row) else ""
-            if key_val and key_val in key_to_row_num:
-                row_num = key_to_row_num[key_val]
+    for row in table.rows:
+        key_val = str(row[src_key_idx]).strip() if src_key_idx < len(row) else ""
+        if key_val and key_val in key_to_existing:
+            row_num, existing_row = key_to_existing[key_val]
+            if _rows_differ(row, existing_row, num_cols):
                 batch_updates.append(
                     {
                         "range": f"{quoted_title}!A{row_num}:{end_col_a1}{row_num}",
@@ -424,29 +447,40 @@ def update_google_sheet(config: AppConfig, table: ParsedTable, log: LogCallback 
                     }
                 )
             else:
-                rows_to_append.append(row)
+                unchanged_count += 1
+        else:
+            new_rows.append(row)
 
-        if batch_updates:
-            log(f"Updating {len(batch_updates)} existing row(s) in '{ws_title}'...")
-            for offset in range(0, len(batch_updates), 500):
-                client.batch_update_values(config.google_sheet_id, batch_updates[offset : offset + 500])
+    # Update modified existing rows FIRST before inserting new rows at top shifts row indices.
+    if batch_updates:
+        log(f"Updating {len(batch_updates)} modified row(s) in '{ws_title}' (skipping {unchanged_count} unchanged)...")
+        for offset in range(0, len(batch_updates), 500):
+            client.batch_update_values(config.google_sheet_id, batch_updates[offset : offset + 500])
+    else:
+        log(f"No existing rows changed ({unchanged_count} unchanged).")
 
-        if rows_to_append:
-            log(f"Appending {len(rows_to_append)} new row(s) to '{ws_title}'...")
-            for offset in range(0, len(rows_to_append), CHUNK_SIZE):
+    if new_rows:
+        if mode == "smart_top":
+            log(f"Inserting {len(new_rows)} new row(s) at TOP (below header) in '{ws_title}'...")
+            client.insert_rows(config.google_sheet_id, ws_id, start_index=1, count=len(new_rows))
+            _write_in_chunks(client, config.google_sheet_id, ws_title, new_rows, start_row=2)
+        else:
+            log(f"Adding {len(new_rows)} new row(s) at BOTTOM of '{ws_title}'...")
+            for offset in range(0, len(new_rows), CHUNK_SIZE):
                 client.append_values(
                     config.google_sheet_id,
                     ws_title,
-                    rows_to_append[offset : offset + CHUNK_SIZE],
+                    new_rows[offset : offset + CHUNK_SIZE],
                 )
+    else:
+        log("No new rows to add.")
 
-        return SyncSummary(
-            spreadsheet_title=spreadsheet_title,
-            worksheet_title=ws_title,
-            sync_mode=mode,
-            rows_written=len(batch_updates) + len(rows_to_append),
-            rows_updated=len(batch_updates),
-            rows_appended=len(rows_to_append),
-        )
-
-    raise ValueError(f"Unsupported SYNC_MODE: '{mode}'")
+    return SyncSummary(
+        spreadsheet_title=spreadsheet_title,
+        worksheet_title=ws_title,
+        sync_mode=mode,
+        rows_written=len(batch_updates) + len(new_rows),
+        rows_updated=len(batch_updates),
+        rows_appended=len(new_rows),
+        rows_unchanged=unchanged_count,
+    )

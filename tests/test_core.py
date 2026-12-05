@@ -1,4 +1,4 @@
-"""Unit tests for config, Excel parsing, and Google Sheets sync logic."""
+"""Unit tests for config, Excel parsing, fixed filters, and incremental Google Sheets sync."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pandas as pd
 
 from src.config import AppConfig, extract_sheet_id
 from src.excel_parser import ParsedTable, parse_excel_file
-from src.filters import FilterCondition, FilterRule, apply_filters, load_filter_rules, save_filter_rules
+from src.filters import FilterSettings, apply_filters, extract_available_options
 from src.sheets_updater import update_google_sheet
 
 
@@ -32,8 +32,14 @@ class TestConfig(unittest.TestCase):
                 portal_password="p@ss#word$123",
                 google_sheet_id="https://docs.google.com/spreadsheets/d/TEST_SHEET_ID/edit",
                 google_worksheet_name="Applications",
-                sync_mode="upsert",
-                upsert_key_column="ID",
+                sync_mode="smart_top",
+                upsert_key_column="CAMS ID",
+                filter_intakes=["January/February 2027", "May/June 2026"],
+                filter_exclude_statuses=["Case Closed"],
+                filter_exclude_duplicates=True,
+                filter_date_column="Last Updated",
+                filter_date_from="01-10-2026",
+                filter_date_to="31-12-2026",
                 headless=True,
                 env_file=env_path,
             )
@@ -43,8 +49,14 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(loaded.portal_password, "p@ss#word$123")
             self.assertEqual(loaded.google_sheet_id, "TEST_SHEET_ID")
             self.assertEqual(loaded.google_worksheet_name, "Applications")
-            self.assertEqual(loaded.sync_mode, "upsert")
-            self.assertEqual(loaded.upsert_key_column, "ID")
+            self.assertEqual(loaded.sync_mode, "smart_top")
+            self.assertEqual(loaded.upsert_key_column, "CAMS ID")
+            self.assertEqual(loaded.filter_intakes, ["January/February 2027", "May/June 2026"])
+            self.assertEqual(loaded.filter_exclude_statuses, ["Case Closed"])
+            self.assertTrue(loaded.filter_exclude_duplicates)
+            self.assertEqual(loaded.filter_date_column, "Last Updated")
+            self.assertEqual(loaded.filter_date_from, "01-10-2026")
+            self.assertEqual(loaded.filter_date_to, "31-12-2026")
             self.assertTrue(loaded.headless)
 
     def test_bundled_service_account_fallback(self) -> None:
@@ -93,100 +105,146 @@ class TestExcelParser(unittest.TestCase):
 
 
 class TestSheetsUpdater(unittest.TestCase):
-    def test_replace_and_upsert_modes(self) -> None:
+    def _mock_client(self, existing_rows: list[list[object]]) -> MagicMock:
+        mock_client = MagicMock()
+        mock_client.get_metadata.return_value = {
+            "properties": {"title": "Test Sheet"},
+            "sheets": [
+                {
+                    "properties": {
+                        "sheetId": 0,
+                        "title": "Sheet1",
+                        "gridProperties": {"rowCount": 100, "columnCount": 26},
+                    }
+                }
+            ],
+        }
+        mock_client.get_values.return_value = existing_rows
+        return mock_client
+
+    def test_smart_bottom_skips_unchanged_updates_modified_and_appends_new(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sa_path = Path(tmp) / "sa.json"
             sa_path.write_text(
                 '{"client_email": "bot@example.iam.gserviceaccount.com", "private_key": "dummy"}',
                 encoding="utf-8",
             )
-
-            csv_path = Path(tmp) / "data.csv"
-            csv_path.write_text("ID,Name,Status\n1,Alice,Approved\n2,Bob,Pending\n", encoding="utf-8")
-            table = parse_excel_file(csv_path)
-
-            mock_client = MagicMock()
-            mock_client.get_metadata.return_value = {
-                "properties": {"title": "Test Sheet"},
-                "sheets": [
-                    {
-                        "properties": {
-                            "sheetId": 0,
-                            "title": "Sheet1",
-                            "gridProperties": {"rowCount": 100, "columnCount": 26},
-                        }
-                    }
+            table = ParsedTable(
+                headers=["CAMS ID", "Name", "Status"],
+                rows=[
+                    [1, "Alice", "Offer Issued"],   # unchanged vs existing ["1", "Alice", "Offer Issued"]
+                    [2, "Bob", "Case Closed"],      # modified vs existing ["2", "Bob", "Pending"]
+                    [3, "Cara", "Enquiry"],         # new row
                 ],
-            }
-            mock_client.get_values.return_value = [
-                ["ID", "Name", "Status"],
-                ["1", "Alice", "New"],
+                source_file=Path("dummy.xlsx"),
+                sheet_name="Applications",
+            )
+            existing = [
+                ["CAMS ID", "Name", "Status"],
+                ["1", "Alice", "Offer Issued"],
+                ["2", "Bob", "Pending"],
             ]
-
+            mock_client = self._mock_client(existing)
             cfg = AppConfig(
                 service_account_file=sa_path,
                 google_sheet_id="SHEET123",
                 google_worksheet_name="Sheet1",
-                sync_mode="replace",
+                sync_mode="smart_bottom",
+                upsert_key_column="CAMS ID",
             )
 
             with patch("src.sheets_updater._authorize_client", return_value=mock_client):
                 summary = update_google_sheet(cfg, table)
-                self.assertEqual(summary.rows_written, 2)
-                mock_client.clear_worksheet.assert_called_once_with("SHEET123", "Sheet1")
-                mock_client.update_values.assert_called_once()
+                self.assertEqual(summary.rows_unchanged, 1)
+                self.assertEqual(summary.rows_updated, 1)
+                self.assertEqual(summary.rows_appended, 1)
+                mock_client.batch_update_values.assert_called_once_with(
+                    "SHEET123",
+                    [{"range": "'Sheet1'!A3:C3", "values": [[2, "Bob", "Case Closed"]]}],
+                )
+                mock_client.append_values.assert_called_once_with(
+                    "SHEET123",
+                    "Sheet1",
+                    [[3, "Cara", "Enquiry"]],
+                )
 
-                cfg.sync_mode = "upsert"
-                cfg.upsert_key_column = "ID"
-                summary_upsert = update_google_sheet(cfg, table)
-                self.assertEqual(summary_upsert.rows_updated, 1)
-                self.assertEqual(summary_upsert.rows_appended, 1)
-                mock_client.batch_update_values.assert_called_once()
-                mock_client.append_values.assert_called_once()
+    def test_smart_top_inserts_new_rows_below_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sa_path = Path(tmp) / "sa.json"
+            sa_path.write_text(
+                '{"client_email": "bot@example.iam.gserviceaccount.com", "private_key": "dummy"}',
+                encoding="utf-8",
+            )
+            table = ParsedTable(
+                headers=["CAMS ID", "Name", "Status"],
+                rows=[
+                    [1, "Alice", "Offer Issued"],
+                    [3, "Cara", "Enquiry"],
+                    [4, "Dan", "Enquiry"],
+                ],
+                source_file=Path("dummy.xlsx"),
+                sheet_name="Applications",
+            )
+            existing = [
+                ["CAMS ID", "Name", "Status"],
+                ["1", "Alice", "Offer Issued"],
+            ]
+            mock_client = self._mock_client(existing)
+            cfg = AppConfig(
+                service_account_file=sa_path,
+                google_sheet_id="SHEET123",
+                google_worksheet_name="Sheet1",
+                sync_mode="smart_top",
+                upsert_key_column="CAMS ID",
+            )
+
+            with patch("src.sheets_updater._authorize_client", return_value=mock_client):
+                summary = update_google_sheet(cfg, table)
+                self.assertEqual(summary.rows_unchanged, 1)
+                self.assertEqual(summary.rows_updated, 0)
+                self.assertEqual(summary.rows_appended, 2)
+                mock_client.insert_rows.assert_called_once_with("SHEET123", 0, start_index=1, count=2)
+                mock_client.update_values.assert_called_once_with(
+                    "SHEET123",
+                    "'Sheet1'!A2",
+                    [[3, "Cara", "Enquiry"], [4, "Dan", "Enquiry"]],
+                )
 
 
 class TestFilters(unittest.TestCase):
-    def test_exclude_completed_in_september_and_date_month(self) -> None:
+    def test_fixed_intake_status_duplicate_and_date_range_filters(self) -> None:
         table = ParsedTable(
-            headers=["CAMS ID", "Intake", "Primary Status", "Last Updated"],
+            headers=["CAMS ID", "Intake", "Primary Status", "Secondary Status", "Last Updated"],
             rows=[
-                [1, "September/October 2026", "Case Closed", "18-09-2026"],
-                [2, "September/October 2026", "Offer Issued", "18-10-2026"],
-                [3, "January/February 2027", "Case Closed", "05-12-2026"],
-                [4, "January/February 2027", "Offer Issued", "02-09-2026"],
+                [1, "September/October 2026", "Offer Issued", "Conditional Offer", "18-10-2026"],
+                [2, "January/February 2027", "Case Closed", "Any Other Reason", "18-10-2026"],
+                [3, "January/February 2027", "Offer Issued", "Duplicate Entry", "18-10-2026"],
+                [4, "January/February 2027", "Offer Issued", "Conditional Offer", "01-09-2026"],
+                [5, "January/February 2027", "Offer Issued", "Conditional Offer", "25-10-2026"],
             ],
             source_file=Path("dummy.xlsx"),
             sheet_name="Applications",
         )
-        rules = [
-            FilterRule(
-                name="Ignore completed in September intake",
-                action="exclude",
-                enabled=True,
-                conditions=[
-                    FilterCondition("Intake", "contains", "September"),
-                    FilterCondition("Primary Status", "in_list", "Case Closed, Full and Final Payment Done"),
-                ],
-            ),
-            FilterRule(
-                name="Ignore Last Updated in September",
-                action="exclude",
-                enabled=True,
-                conditions=[FilterCondition("Last Updated", "month_is", "September")],
-            ),
-        ]
-        result = apply_filters(table, rules)
-        self.assertEqual(result.total_rows, 4)
-        self.assertEqual(result.excluded_rows, 2)
-        self.assertEqual(result.kept_rows, 2)
-        self.assertEqual([r[0] for r in result.table.rows], [2, 3])
+        opts = extract_available_options(table.headers, table.rows)
+        self.assertEqual(opts["intakes"], ["September/October 2026", "January/February 2027"])
+        self.assertEqual(opts["statuses"], ["Offer Issued", "Case Closed"])
 
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "filters.json"
-            save_filter_rules(p, rules)
-            reloaded = load_filter_rules(p)
-            self.assertEqual(len(reloaded), 2)
-            self.assertEqual(reloaded[0].conditions[1].operator, "in_list")
+        settings = FilterSettings(
+            selected_intakes=["January/February 2027"],
+            excluded_statuses=["Case Closed"],
+            exclude_duplicates=True,
+            date_column="Last Updated",
+            date_from="01-10-2026",
+            date_to="31-10-2026",
+        )
+        result = apply_filters(table, settings)
+        self.assertEqual(result.total_rows, 5)
+        self.assertEqual(result.excluded_by_intake, 1)
+        self.assertEqual(result.excluded_by_status, 1)
+        self.assertEqual(result.excluded_by_duplicate, 1)
+        self.assertEqual(result.excluded_by_date, 1)
+        self.assertEqual(result.kept_rows, 1)
+        self.assertEqual([r[0] for r in result.table.rows], [5])
 
 
 if __name__ == "__main__":

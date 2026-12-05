@@ -5,7 +5,6 @@
 credentials/
 *.json
 !package.json
-!filters.example.json
 *.pem
 *.key
 .crizac_session.json

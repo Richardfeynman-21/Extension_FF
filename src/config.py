@@ -6,7 +6,7 @@ import os
 import re
 import stat
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -14,7 +14,8 @@ from dotenv import dotenv_values, set_key
 
 DEFAULT_PORTAL_URL = "https://www.crizac.com/authentication/login"
 DEFAULT_SHEET_ID = "1PVm1MGdbMbGKJH9EY9FotVW53J-9UhXEbO0pVJKzwcw"
-VALID_SYNC_MODES = ("replace", "append", "upsert")
+DEFAULT_KEY_COLUMN = "CAMS ID"
+VALID_SYNC_MODES = ("smart_bottom", "smart_top")
 _SHEET_URL_RE = re.compile(r"/spreadsheets/d/([a-zA-Z0-9-_]+)")
 
 
@@ -28,8 +29,6 @@ def get_bundle_dir() -> Path:
 def get_base_dir() -> Path:
     """Return the writable base directory for config, credentials, and downloads."""
     if getattr(sys, "frozen", False):
-        # When bundled (e.g. macOS .app or Linux binary), prefer an explicit local .env
-        # beside the binary if present, otherwise store private data under ~/.crizac_sheet_sync.
         exe_dir = Path(sys.executable).resolve().parent
         if (exe_dir / ".env").exists():
             return exe_dir
@@ -70,6 +69,12 @@ def _parse_int(value: Optional[str], default: int) -> int:
         return default
 
 
+def _parse_csv_list(value: Optional[str]) -> list[str]:
+    if not value or not value.strip():
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
 def _resolve_path(raw_path: str, base_dir: Path) -> Path:
     expanded = Path(raw_path.strip()).expanduser() if raw_path.strip() else Path()
     if not raw_path.strip():
@@ -94,12 +99,17 @@ class AppConfig:
     download_timeout_sec: int = 90
     download_dir: Path = Path("downloads")
     excel_sheet_name: str = ""
-    filter_rules_file: Path = Path("filters.json")
     service_account_file: Path = Path("credentials/service_account.json")
-    google_sheet_id: str = ""
+    google_sheet_id: str = DEFAULT_SHEET_ID
     google_worksheet_name: str = "Sheet1"
-    sync_mode: str = "replace"
-    upsert_key_column: str = ""
+    sync_mode: str = "smart_bottom"
+    upsert_key_column: str = DEFAULT_KEY_COLUMN
+    filter_intakes: list[str] = field(default_factory=list)
+    filter_exclude_statuses: list[str] = field(default_factory=list)
+    filter_exclude_duplicates: bool = False
+    filter_date_column: str = ""
+    filter_date_from: str = ""
+    filter_date_to: str = ""
     env_file: Path = Path(".env")
 
     @classmethod
@@ -116,12 +126,11 @@ class AppConfig:
             val = values.get(key)
             return val if val is not None else default
 
-        sync_mode = get("SYNC_MODE", "replace").strip().lower()
+        sync_mode = get("SYNC_MODE", "smart_bottom").strip().lower()
         if sync_mode not in VALID_SYNC_MODES:
-            sync_mode = "replace"
+            sync_mode = "smart_bottom"
 
         raw_download = get("DOWNLOAD_DIR", "downloads") or "downloads"
-        raw_filters = get("FILTER_RULES_FILE", "filters.json") or "filters.json"
         raw_sa = get("GOOGLE_SERVICE_ACCOUNT_FILE", "credentials/service_account.json") or "credentials/service_account.json"
         sa_path = _resolve_path(raw_sa, base_dir)
         if not sa_path.exists():
@@ -143,12 +152,17 @@ class AppConfig:
             download_timeout_sec=_parse_int(get("DOWNLOAD_TIMEOUT_SEC", "90"), default=90),
             download_dir=_resolve_path(raw_download, base_dir),
             excel_sheet_name=get("EXCEL_SHEET_NAME", "").strip(),
-            filter_rules_file=_resolve_path(raw_filters, base_dir),
             service_account_file=sa_path,
             google_sheet_id=extract_sheet_id(get("GOOGLE_SHEET_ID", DEFAULT_SHEET_ID)) or DEFAULT_SHEET_ID,
             google_worksheet_name=get("GOOGLE_WORKSHEET_NAME", "Sheet1").strip() or "Sheet1",
             sync_mode=sync_mode,
-            upsert_key_column=get("UPSERT_KEY_COLUMN", "").strip(),
+            upsert_key_column=get("UPSERT_KEY_COLUMN", DEFAULT_KEY_COLUMN).strip() or DEFAULT_KEY_COLUMN,
+            filter_intakes=_parse_csv_list(get("FILTER_INTAKES", "")),
+            filter_exclude_statuses=_parse_csv_list(get("FILTER_EXCLUDE_STATUSES", "")),
+            filter_exclude_duplicates=_parse_bool(get("FILTER_EXCLUDE_DUPLICATES", "false"), default=False),
+            filter_date_column=get("FILTER_DATE_COLUMN", "").strip(),
+            filter_date_from=get("FILTER_DATE_FROM", "").strip(),
+            filter_date_to=get("FILTER_DATE_TO", "").strip(),
             env_file=target_env,
         )
 
@@ -177,12 +191,17 @@ class AppConfig:
             "DOWNLOAD_TIMEOUT_SEC": str(self.download_timeout_sec),
             "DOWNLOAD_DIR": str(self.download_dir),
             "EXCEL_SHEET_NAME": self.excel_sheet_name.strip(),
-            "FILTER_RULES_FILE": str(self.filter_rules_file),
             "GOOGLE_SERVICE_ACCOUNT_FILE": str(self.service_account_file),
             "GOOGLE_SHEET_ID": extract_sheet_id(self.google_sheet_id),
             "GOOGLE_WORKSHEET_NAME": self.google_worksheet_name.strip() or "Sheet1",
-            "SYNC_MODE": self.sync_mode if self.sync_mode in VALID_SYNC_MODES else "replace",
-            "UPSERT_KEY_COLUMN": self.upsert_key_column.strip(),
+            "SYNC_MODE": self.sync_mode if self.sync_mode in VALID_SYNC_MODES else "smart_bottom",
+            "UPSERT_KEY_COLUMN": self.upsert_key_column.strip() or DEFAULT_KEY_COLUMN,
+            "FILTER_INTAKES": ", ".join(self.filter_intakes),
+            "FILTER_EXCLUDE_STATUSES": ", ".join(self.filter_exclude_statuses),
+            "FILTER_EXCLUDE_DUPLICATES": "true" if self.filter_exclude_duplicates else "false",
+            "FILTER_DATE_COLUMN": self.filter_date_column.strip(),
+            "FILTER_DATE_FROM": self.filter_date_from.strip(),
+            "FILTER_DATE_TO": self.filter_date_to.strip(),
         }
         for key, value in fields.items():
             set_key(str(target), key, value, quote_mode="auto")
@@ -212,6 +231,6 @@ class AppConfig:
             errors.append(f"Service account JSON not found at: {self.service_account_file}")
         if not self.google_sheet_id:
             errors.append("GOOGLE_SHEET_ID (or full Google Sheet URL) is required.")
-        if self.sync_mode == "upsert" and not self.upsert_key_column:
-            errors.append("UPSERT_KEY_COLUMN is required when SYNC_MODE=upsert.")
+        if not self.upsert_key_column.strip():
+            errors.append("UPSERT_KEY_COLUMN (e.g. CAMS ID) is required for incremental sync.")
         return errors
