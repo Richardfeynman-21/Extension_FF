@@ -1,0 +1,67 @@
+[
+  {
+    "name": "Ignore completed applications in September intake",
+    "enabled": false,
+    "action": "exclude",
+    "conditions": [
+      {
+        "column": "Intake",
+        "operator": "contains",
+        "value": "September"
+      },
+      {
+        "column": "Primary Status",
+        "operator": "in_list",
+        "value": "Case Closed, Full and Final Payment Done, Commission In Process"
+      }
+    ]
+  },
+  {
+    "name": "Ignore all September intake applications",
+    "enabled": false,
+    "action": "exclude",
+    "conditions": [
+      {
+        "column": "Intake",
+        "operator": "contains",
+        "value": "September"
+      }
+    ]
+  },
+  {
+    "name": "Ignore applications Last Updated in September",
+    "enabled": false,
+    "action": "exclude",
+    "conditions": [
+      {
+        "column": "Last Updated",
+        "operator": "month_is",
+        "value": "September"
+      }
+    ]
+  },
+  {
+    "name": "Ignore Case Closed & Non Commissionable Cases",
+    "enabled": false,
+    "action": "exclude",
+    "conditions": [
+      {
+        "column": "Primary Status",
+        "operator": "in_list",
+        "value": "Case Closed, Non Commissionable Cases"
+      }
+    ]
+  },
+  {
+    "name": "Ignore Duplicate Entries",
+    "enabled": false,
+    "action": "exclude",
+    "conditions": [
+      {
+        "column": "Secondary Status",
+        "operator": "equals",
+        "value": "Duplicate Entry"
+      }
+    ]
+  }
+]

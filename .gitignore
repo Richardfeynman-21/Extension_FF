@@ -1,0 +1,45 @@
+# Secrets, credentials & local sessions - NEVER commit
+.env
+.env.*
+!.env.example
+credentials/
+*.json
+!package.json
+!filters.example.json
+*.pem
+*.key
+.crizac_session.json
+recorded_*.py
+
+# Downloaded data & logs
+downloads/
+logs/
+*.log
+*.xlsx
+*.xls
+*.csv
+
+# Python virtual environments & caches
+.venv/
+.venv*/
+venv/
+venv*/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# PyInstaller build artifacts
+build/
+dist/
+*.spec
+!CrizacSheetSync.spec
+*.exe
+*.app/
+
+# IDEs & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
